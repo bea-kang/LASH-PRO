@@ -40,6 +40,9 @@
   .fb input[type=text] { background:#222228; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:inherit; width:100%; }
   #stats { font-variant-numeric:tabular-nums; color:var(--muted); font-size:12px; }
   body.simple .adv { display:none !important; }
+  body.static .adv, body.static #refRow, body.static #stepCapture, body.static #btnMode, body.static #stats, body.static #btnPickToggle, body.static #pickWrap { display:none !important; }
+  #lashColor button { display:flex; align-items:center; gap:6px; }
+  #lashColor i { width:14px; height:14px; border-radius:50%; display:inline-block; border:1px solid var(--line); }
   .step { border:1px solid var(--line); border-radius:10px; padding:10px; display:flex; flex-direction:column; gap:8px; }
   .step > label { font-weight:600; color:var(--fg); }
 </style>
@@ -65,15 +68,18 @@
     </div>
 
     <div class="ref step">
-      <label>2. 하고 싶은 디자인 올리기</label>
-      <div class="row">
+      <label id="refStepLabel">2. 하고 싶은 디자인 올리기</label>
+      <div class="row" id="refRow">
         <button class="primary" id="btnRef">레퍼런스 사진 올리기</button>
         <input type="file" id="refFile" accept="image/*" hidden>
         <img id="refThumb" alt="" style="display:none;height:44px;border-radius:6px;object-fit:cover">
       </div>
       <div class="hint" id="refStatus">샵 인스타 스크린샷을 올리면 10초쯤 뒤 내 눈에 바로 붙어요.</div>
-      <label>시판 속눈썹으로 바로 해보기</label>
+      <label id="presetsLabel">시판 속눈썹으로 바로 해보기</label>
       <div class="row" id="presets" style="gap:10px;flex-wrap:wrap"></div>
+      <label>컬러</label>
+      <div class="seg" id="lashColor" style="flex-wrap:wrap"></div>
+      <div class="hint" id="colorHint">모양은 그대로, 색만 바꿔서 입혀봐요. 색은 화면 표현이라 실제 제품과 다를 수 있어요.</div>
       <div class="row"><button id="btnPickToggle" class="ghost" style="display:none">점 수정</button></div>
       <div id="pickWrap" style="display:none">
         <label>사진 그대로 붙이기 (방식 C) — 레퍼런스 위에 <b id="pickStep">① 눈앞(안쪽 끝)</b> 클릭</label>
@@ -236,7 +242,12 @@
     '붙였어요. 라이브에서 움직여 보세요. 길이는 레퍼런스 눈 너비 대비 비율로 맞춰져요.': 'Attached. Move around in live view. Length is scaled to the reference eye width.',
     '번역 중… (5~15초)': 'Reading the design… (5–15s)', '눈마다 레퍼런스 배율로 잘라 만드는 중… (30~60초)': 'Cropping each eye at reference scale and generating… (30–60s)',
     'B(눈 단위 전이) 만드는 중… (30~60초)': 'Making B (per-eye transfer)… (30–60s)', 'A(전체 프레임 생성) 만드는 중… (20~50초)': 'Making A (full-frame generation)… (20–50s)',
-    '3점 완료. "이 속눈썹을 내 눈에 붙이기"를 누르세요.': '3 points set. Tap "Put these lashes on my eyes".', '1차 점… 눈 주변을 확대해서 다시 찍는 중': 'Coarse points… zooming in around the eye for a second pass',
+    '3점 완료. "이 속눈썹을 내 눈에 붙이기"를 누르세요.': '3 points set. Tap "Put these lashes on my eyes".',
+    '컬러': 'Color', '모양은 그대로, 색만 바꿔서 입혀봐요. 색은 화면 표현이라 실제 제품과 다를 수 있어요.': 'Same shape, different color. Colors are on-screen previews and may differ from the actual product.',
+    '원본': 'Original', '블랙': 'Black', '다크 브라운': 'Dark brown', '브라운': 'Brown', '밀크 브라운': 'Milk brown', '버건디': 'Burgundy', '애쉬': 'Ash',
+    '2. 스타일과 컬러 고르기': '2. Pick a style and color', '스타일': 'Style', '내 눈에서 미리 입혀보기': 'Try lashes on your own eyes, live',
+    '카메라를 켜면 바로 붙어요.': 'They will appear as soon as the camera is on.', '붙였어요. 고개를 움직이고 컬러를 바꿔 보세요.': 'Attached. Move your head and try other colors.',
+    'AI로 만든 연출 이미지를 쓴 데모예요. 얼굴 영상은 기기 밖으로 나가지 않아요.': 'This demo uses AI-made concept images. Your camera feed never leaves your device.', '1차 점… 눈 주변을 확대해서 다시 찍는 중': 'Coarse points… zooming in around the eye for a second pass',
   };
   const RX = [
     [/^실패: (.*)$/s, 'Failed: $1'], [/^저장됨 \(runs\/(.*)\)$/, 'Saved (runs/$1)'],
@@ -373,6 +384,16 @@ seg('#engine', v => { state.engine = v; });
 seg('#renderMode', v => { state.renderMode = v; });
 seg('#guided', v => { state.guided = v === '1'; });
 function applyMode() { document.body.classList.toggle('simple', state.simple); $('#btnMode').textContent = state.simple ? '고급' : '간단'; }
+// 정적 데모 (Netlify, 2026-12-12): 서버 없이 미리 만든 스프라이트 프리셋만. build_static.py 가 window.LP_STATIC 을 넣거나 ?static
+const STATIC = !!window.LP_STATIC || new URLSearchParams(location.search).has('static');
+if (STATIC) {
+  document.body.classList.add('static');
+  const _fetch = window.fetch.bind(window);
+  window.fetch = (u, o) => (typeof u === 'string' && u.startsWith('/api/')) ? Promise.resolve(new Response(JSON.stringify({ error: 'static demo' }), { status: 503 })) : _fetch(u, o);
+  $('#refStepLabel').textContent = '2. 스타일과 컬러 고르기'; $('#presetsLabel').textContent = '스타일';
+  $('#hdrSub').textContent = '내 눈에서 미리 입혀보기';
+  $('#refStatus').textContent = 'AI로 만든 연출 이미지를 쓴 데모예요. 얼굴 영상은 기기 밖으로 나가지 않아요.';
+}
 // ?demo : 영상 촬영용 (2026-10-30). 개발용 요소 숨김. ?demo&lang=en 이면 영어로 시작
 if (location.search.includes('demo')) {
   document.body.classList.add('demo');
@@ -401,14 +422,22 @@ $('#refFile').addEventListener('change', e => { const f = e.target.files[0]; if 
 // 시판 제품 프리셋: presets/catalog.json → 썸네일. 누르면 업로드와 같은 흐름
 fetch('presets/catalog.json', { cache: 'no-store' }).then(r => r.json()).then(list => {   // 카탈로그는 자주 바뀌니 캐시 안 함
   const wrap = $('#presets');
+  if (STATIC) list = list.filter(p => p.sprite);
   for (const p of list) {
     if (p.name_en && window.i18nAdd) window.i18nAdd(`${p.brand} ${p.name}`, `${p.brand_en || p.brand} ${p.name_en}`);
-    const b = document.createElement('button'); b.className = 'ghost'; b.style.cssText = 'padding:6px;display:flex;flex-direction:column;align-items:center;gap:4px;max-width:120px';
+    const b = document.createElement('button'); b.className = 'ghost'; b.dataset.id = p.id; b.style.cssText = 'padding:6px;display:flex;flex-direction:column;align-items:center;gap:4px;max-width:120px';
     b.innerHTML = `<img src="${p.image}" alt="" style="width:88px;height:88px;object-fit:cover;border-radius:8px"><span style="font-size:11px;line-height:1.2;text-align:center">${p.brand} ${p.name}</span>`;
-    b.addEventListener('click', async () => { const blob = await (await fetch(p.image)).blob(); loadReference(new File([blob], p.id + '.png', { type: blob.type || 'image/png' }), { preset: p }); });
+    b.addEventListener('click', async () => {
+      if (p.sprite) return attachBaked(p);   // 미리 만든 스프라이트 (정적 데모, 2026-12-12): 서버 없이 바로 붙임
+      const blob = await (await fetch(p.image)).blob(); loadReference(new File([blob], p.id + '.png', { type: blob.type || 'image/png' }), { preset: p });
+    });
     wrap.appendChild(b);
     if (p.buy) { const a = document.createElement('a'); a.href = p.buy; a.target = '_blank'; a.rel = 'noopener'; a.textContent = '구매'; a.style.cssText = 'font-size:11px;margin-top:2px'; b.appendChild(a); }
   }
+  // ?preset=<id> : 광고 랜딩에서 바로 그 스타일로 시작
+  const want = new URLSearchParams(location.search).get('preset');
+  const first = list.find(p => p.id === want) || (STATIC ? list[0] : null);
+  if (first && first.sprite) attachBaked(first);
 }).catch(() => {});
 async function loadReference(f, opts = {}) {
   const st = $('#refStatus'); st.className = 'hint'; st.textContent = '번역 중… (5~15초)';
@@ -491,7 +520,8 @@ let liveLayer = null;                                      // 생성 결과에�
 let refImg = null;                                         // 레퍼런스 원본 Image
 const pick = { pts: [] };                                  // 레퍼런스 위 3점 (레퍼런스 픽셀 좌표)
 const fb = { me: null, ref: null };
-function updateTryonBtn() { const off = !(refDataUrl && lastLm && state.mode); $('#btnTryon').disabled = off; $('#btnCompare').disabled = off; if (pendingAttach && lastLm && pick.pts.length === 3) { pendingAttach = false; $('#btnPixel').click(); } }
+function updateTryonBtn() { if (pendingBaked && lastLm) { const b = pendingBaked; pendingBaked = null; attachServerLayer(b); }
+  const off = !(refDataUrl && lastLm && state.mode); $('#btnTryon').disabled = off; $('#btnCompare').disabled = off; if (pendingAttach && lastLm && pick.pts.length === 3) { pendingAttach = false; $('#btnPixel').click(); } }
 
 try {
   const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
@@ -883,7 +913,7 @@ function drawLidStrips(c, U, R, rw, sprite, rx, ry, k, rootOff) {
     // 세기: 겹쳐 그리는 횟수 (알파 누적). 조명: 사용자 눈 주변 밝기에 가닥 밝기를 맞춤
     const scale = U.w / rw;
     const passes = liveLayer?.server ? 1 : Math.max(1, Math.round(state.lashStrength * (scale < 0.45 ? 0.6 : scale < 0.7 ? 0.8 : 1))); // 서버 매트는 알파가 이미 정확해 겹쳐 그리지 않음
-    c.filter = `brightness(${(liveLayer.tone || 1).toFixed(2)})`;
+    c.filter = `brightness(${(colorLocked() ? 1 : (liveLayer.tone || 1)).toFixed(2)})`;   // 컬러 속눈썹은 사용자 속눈썹 밝기에 맞추면 색이 죽어서 고정
     for (let pIdx = 0; pIdx < passes; pIdx++) {
       c.globalAlpha = pIdx === 0 ? 1 : 0.8;
       c.drawImage(sprite, rx, ry);
@@ -1285,11 +1315,97 @@ $('#btnPixel').addEventListener('click', () => {
     show: true, run_id: 'pixel-' + Date.now(), before: null, after: null, pixel: true, refBg: one.bg, refLash: sv ? sv.upper.refLash : one.refLash, tone: null, profile, server: !!sv,
   };
   $('#btnPixelOff').style.display = ''; $('#btnGenToggle').style.display = 'none';
+  applyLashColor();
   if (state.debug) showSprite(liveLayer.eyes[0]);
   $('#pickStatus').className = 'hint ok'; $('#pickStatus').textContent = '붙였어요. 라이브에서 움직여 보세요. 길이는 레퍼런스 눈 너비 대비 비율로 맞춰져요.';
   if (state.mode === 'video') { lastVideoTime = -1; requestAnimationFrame(loop); }
 });
 $('#btnPixelOff').addEventListener('click', e => { liveLayer = null; e.target.style.display = 'none'; $('#pickStatus').className = 'hint'; $('#pickStatus').textContent = '뗐어요.'; });
+
+// ---- 컬러 재채색 (2026-12-12) ----
+// 스프라이트의 모양(알파)은 그대로 두고 색만 바꾼다. 레퍼런스는 진한 색으로 만들어 매트를 깨끗하게 뽑고, 컬러는 여기서 입힌다
+// (서버 매트는 붉은기·채도 높은 픽셀을 버리므로 버건디·밝은 브라운 레퍼런스는 직접 못 뽑음)
+const LASH_COLORS = [
+  { id: 'original', ko: '원본', hex: null },
+  { id: 'black', ko: '블랙', hex: '#1c1a1a' },
+  { id: 'darkbrown', ko: '다크 브라운', hex: '#3d2a20' },
+  { id: 'brown', ko: '브라운', hex: '#62402c' },
+  { id: 'milkbrown', ko: '밀크 브라운', hex: '#8a6a54' },
+  { id: 'burgundy', ko: '버건디', hex: '#5c2430' },
+  { id: 'ash', ko: '애쉬', hex: '#5d5a58' },
+];
+state.lashColor = LASH_COLORS.some(c => c.id === new URLSearchParams(location.search).get('color')) ? new URLSearchParams(location.search).get('color') : 'original';
+function colorLocked() { return !['original', 'black'].includes(state.lashColor); }
+function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+const recolorCache = new WeakMap();
+function recolorSprite(img, hex) {
+  if (!hex) return img;
+  let byHex = recolorCache.get(img); if (!byHex) { byHex = {}; recolorCache.set(img, byHex); }
+  if (byHex[hex]) return byHex[hex];
+  const c = document.createElement('canvas'); c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height;
+  const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0);
+  const d = x.getImageData(0, 0, c.width, c.height), p = d.data, [R, G, B] = hexRgb(hex);
+  const lums = []; for (let i = 0; i < p.length; i += 4 * 7) if (p[i + 3] > 200) lums.push(0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]);
+  lums.sort((a, b) => a - b); const Lm = lums.length ? lums[lums.length >> 1] : 40;   // 가닥 대표 밝기
+  for (let i = 0; i < p.length; i += 4) {
+    if (!p[i + 3]) continue;
+    const l = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+    const k = Math.max(0.6, Math.min(1.6, 1 + (l - Lm) / 160));   // 원래 명암(하이라이트, 끝 부분)을 살려 질감 유지
+    p[i] = Math.min(255, R * k); p[i + 1] = Math.min(255, G * k); p[i + 2] = Math.min(255, B * k);
+  }
+  x.putImageData(d, 0, 0); byHex[hex] = c; return c;
+}
+function applyLashColor() {
+  setSeg('#lashColor', state.lashColor);
+  if (!liveLayer || !liveLayer.eyes) return;
+  const hex = (LASH_COLORS.find(c => c.id === state.lashColor) || {}).hex || null;
+  for (const eye of liveLayer.eyes) {
+    if (!eye.spriteOrig) eye.spriteOrig = eye.sprite;
+    eye.sprite = recolorSprite(eye.spriteOrig, hex);
+    if (eye.lower) {
+      if (!eye.lower.spriteOrig) eye.lower = { ...eye.lower, spriteOrig: eye.lower.sprite };
+      eye.lower.sprite = recolorSprite(eye.lower.spriteOrig, hex);
+    }
+  }
+  if (state.debug) showSprite(liveLayer.eyes[0]);
+}
+(() => {
+  const wrap = $('#lashColor');
+  for (const col of LASH_COLORS) {
+    const b = document.createElement('button'); b.dataset.v = col.id;
+    b.innerHTML = col.hex ? `<i style="background:${col.hex}"></i><span>${col.ko}</span>` : `<span>${col.ko}</span>`;
+    b.addEventListener('click', () => { state.lashColor = col.id; applyLashColor(); });
+    wrap.appendChild(b);
+  }
+  setSeg('#lashColor', state.lashColor);
+})();
+
+if (location.search.includes('selftest')) window.__lp = { recolorSprite, LASH_COLORS };   // 자동 테스트용
+
+// ---- 미리 만든 스프라이트 프리셋 (정적 데모, 2026-12-12) ----
+// catalog.json 항목에 sprite: { upper: { png, inner, outer, w, up, ref_lash }, lower? } 가 있으면 서버 없이 바로 붙인다.
+// 만드는 법: bake_preset.py (레퍼런스 사진 + 눈 점 → 스프라이트 PNG + 카탈로그 항목)
+let pendingBaked = null;
+async function attachBaked(p) {
+  const mk = async s => {
+    const img = new Image(); img.src = s.png; await img.decode();
+    const inner = v2(s.inner[0], s.inner[1]), outer = v2(s.outer[0], s.outer[1]);
+    return { sprite: img, w: s.w, refLash: s.ref_lash, lid: { inner, outer, top: mul(add(inner, outer), 0.5), up: v2(s.up[0], s.up[1]), root: null } };
+  };
+  const sv = { upper: await mk(p.sprite.upper), lower: p.sprite.lower ? await mk(p.sprite.lower) : null, preset: p };
+  const thumb = $('#refThumb'); thumb.src = p.image; thumb.style.display = '';
+  [...$('#presets').children].forEach(x => x.classList.toggle('on', x.dataset.id === p.id));
+  if (!lastLm) { pendingBaked = sv; $('#refStatus').className = 'hint'; $('#refStatus').textContent = '카메라를 켜면 바로 붙어요.'; return; }
+  attachServerLayer(sv);
+}
+function attachServerLayer(sv) {
+  const mkEye = () => ({ sprite: sv.upper.sprite, rx: 0, ry: 0, src: null, lid: sv.upper.lid, w: sv.upper.w, mirrored: false, openAtCapture: 0.3, smooth: null, pixel: true, lower: sv.lower });
+  liveLayer = { eyes: [mkEye(), mkEye()], show: true, run_id: 'baked-' + (sv.preset ? sv.preset.id : '') + '-' + Date.now(), before: null, after: null, pixel: true, refBg: null, refLash: sv.upper.refLash, tone: null, profile: null, server: true };
+  applyLashColor();
+  $('#btnPixelOff').style.display = '';
+  $('#refStatus').className = 'hint ok'; $('#refStatus').textContent = '붙였어요. 고개를 움직이고 컬러를 바꿔 보세요.';
+  if (state.mode === 'video') { lastVideoTime = -1; requestAnimationFrame(loop); }
+}
 
 // ---- 방식 B: 캡처 → 눈 크롭 → 이미지 편집 → 속눈썹 레이어 ----
 // 레퍼런스에서 눈 주변만 3:2로 크롭 (점 기준). 모델이 디자인에 집중하게

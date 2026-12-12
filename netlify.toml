@@ -1,0 +1,16 @@
+# 정적 데모 (2026-12-12): 서버 없이 미리 만든 스프라이트 프리셋으로 라이브 트라이온만
+[build]
+  command = "python3 spikes/a-live-ar/build_static.py dist"
+  publish = "dist"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Permissions-Policy = "camera=(self)"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+
+[[headers]]
+  for = "/presets/catalog.json"
+  [headers.values]
+    Cache-Control = "no-cache"

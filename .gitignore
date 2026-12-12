@@ -11,3 +11,6 @@ __pycache__/
 spikes/a-live-ar/presets/*.png
 spikes/a-live-ar/presets/*.jpg
 spikes/a-live-ar/server-*.log
+
+# 정적 데모 빌드 결과
+dist/
