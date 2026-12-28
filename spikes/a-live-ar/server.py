@@ -84,14 +84,15 @@ def source_label(src):
     return " / ".join(p for p in parts if p)
 
 
-# 세션 첫 방문의 유입 경로를 기억해 모든 기록에 붙인다. 광고 링크 예: /main?v=a&utm_source=instagram&utm_campaign=launch&utm_content=video1
+# 탭에 들어온 유입 경로를 기억해 모든 기록에 붙인다. 광고 링크 예: /main?v=a&utm_source=instagram&utm_campaign=launch&utm_content=video1
 SOURCE_JS = """<script>
 window._src=(function(){
-  try{var k='lp_src',s=sessionStorage.getItem(k);if(s)return JSON.parse(s)}catch(e){}
   var q=new URLSearchParams(location.search),o={};
   ['utm_source','utm_medium','utm_campaign','utm_content','utm_term','from'].forEach(function(n){var v=q.get(n);if(v)o[n]=v.slice(0,80)});
+  // 새 광고 링크가 아니면 이 탭에서 처음 들어온 경로를 유지
+  try{var s=sessionStorage.getItem('lp_src');if(s&&!Object.keys(o).length)return JSON.parse(s)}catch(e){}
   try{var h=document.referrer&&new URL(document.referrer).hostname;if(h&&h!==location.hostname)o.ref=h}catch(e){}
-  try{sessionStorage.setItem('lp_src',JSON.stringify(o))}catch(e){}
+  try{if(Object.keys(o).length)sessionStorage.setItem('lp_src',JSON.stringify(o))}catch(e){}
   return o})();
 </script>"""
 DEV_BANNER = '<div style="position:fixed;left:8px;bottom:8px;z-index:9999;background:#b3261e;color:#fff;font:700 11px sans-serif;padding:4px 8px;pointer-events:none">TEST</div>'
