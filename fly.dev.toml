@@ -1,0 +1,23 @@
+# 테스트 서버. 배포: fly deploy -c fly.dev.toml --ha=false   (실서비스는 fly.toml, 데이터는 서로 분리)
+app = "lash-tryon-dev"
+primary_region = "nrt"
+
+[env]
+  APP_ENV = "dev"
+  DATA_DIR = "/data"
+
+[mounts]
+  source = "lash_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = true
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

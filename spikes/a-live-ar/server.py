@@ -67,6 +67,34 @@ DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(HERE, "runs")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 ADMIN_MIN_LEN = 12
 MAX_EVENT_BYTES = 16 * 1024
+APP_ENV = os.environ.get("APP_ENV", "prod")          # dev 이면 테스트 표시, 검색 제외, Google Analytics 끔
+SOURCE_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "from", "ref")
+
+
+def clean_source(v):
+    """유입 정보는 정해진 항목만, 안전한 글자만 남긴다."""
+    v = v if isinstance(v, dict) else {}
+    out = {k: re.sub(r"[^\w .:/+-]", "", str(v.get(k) or ""))[:80].strip() for k in SOURCE_KEYS}
+    return {k: x for k, x in out.items() if x}
+
+
+def source_label(src):
+    src = src if isinstance(src, dict) else {}
+    parts = [src.get("utm_source") or src.get("from") or src.get("ref") or "direct", src.get("utm_campaign"), src.get("utm_content")]
+    return " / ".join(p for p in parts if p)
+
+
+# 세션 첫 방문의 유입 경로를 기억해 모든 기록에 붙인다. 광고 링크 예: /main?v=a&utm_source=instagram&utm_campaign=launch&utm_content=video1
+SOURCE_JS = """<script>
+window._src=(function(){
+  try{var k='lp_src',s=sessionStorage.getItem(k);if(s)return JSON.parse(s)}catch(e){}
+  var q=new URLSearchParams(location.search),o={};
+  ['utm_source','utm_medium','utm_campaign','utm_content','utm_term','from'].forEach(function(n){var v=q.get(n);if(v)o[n]=v.slice(0,80)});
+  try{var h=document.referrer&&new URL(document.referrer).hostname;if(h&&h!==location.hostname)o.ref=h}catch(e){}
+  try{sessionStorage.setItem('lp_src',JSON.stringify(o))}catch(e){}
+  return o})();
+</script>"""
+DEV_BANNER = '<div style="position:fixed;left:8px;bottom:8px;z-index:9999;background:#b3261e;color:#fff;font:700 11px sans-serif;padding:4px 8px;pointer-events:none">TEST</div>'
 AUTH_FAIL_DELAY = 1.0   # 무차별 대입 늦추기 (초)
 PRIVACY_VERSION = "2026-12-29"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
 LEAD_KEEP_DAYS = 183     # 신청자 연락처 보관 기간. 지나면 자동 삭제
@@ -684,8 +712,13 @@ class Handler(SimpleHTTPRequestHandler):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
     _private = False
+    _set_lang = None
 
     def end_headers(self):
+        if self._set_lang:
+            self.send_header("Set-Cookie", f"lp_lang={self._set_lang}; Path=/; Max-Age=15552000; SameSite=Lax" + ("" if APP_ENV == "local" else "; Secure"))
+        if APP_ENV == "dev":
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
         if self._private:
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -716,6 +749,27 @@ class Handler(SimpleHTTPRequestHandler):
             return None
         self.path = path
         return super().send_head()
+
+    def _pick_lang(self, qs=None):
+        """주소의 lang > 전에 고른 언어(쿠키) > 브라우저 언어. 한국어가 아니면 영어. 정보가 없으면 한국어."""
+        qs = qs if qs is not None else urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        want = qs.get("lang", [""])[0]
+        if want in ("ko", "en"):
+            self._set_lang = want
+            return want
+        m = re.search(r"(?:^|;\s*)lp_lang=(ko|en)\b", self.headers.get("Cookie", ""))
+        if m:
+            return m.group(1)
+        best, best_q = "ko", 0.0
+        for part in self.headers.get("Accept-Language", "").split(","):
+            tag, _, params = part.strip().partition(";")
+            try:
+                q = float(params.partition("q=")[2] or 1)
+            except ValueError:
+                q = 0.0
+            if tag and tag != "*" and q > best_q:
+                best, best_q = ("ko" if tag.lower().split("-")[0] == "ko" else "en"), q
+        return best
 
     def _admin_ok(self):
         """관리자 비밀번호(Basic 인증) 확인. 실패하면 응답까지 보내고 False.
@@ -752,6 +806,7 @@ class Handler(SimpleHTTPRequestHandler):
                 raise ValueError("object required")
         except ValueError:
             return self._json(400, {"error": "invalid event"})
+        evt["src"] = clean_source(evt.get("src"))
         contact = {k: str(evt.pop(k) or "").strip()[:200] for k in ("phone", "email") if k in evt}
         consent = evt.pop("consent", None) is True
         if any(contact.values()):
@@ -763,9 +818,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(400, {"error": "invalid phone"})
         try:
             if any(contact.values()):
-                lead = {k: str(evt.get(k) or "")[:100] for k in ("event", "page", "variant", "lang", "from")}
+                lead = {k: str(evt.get(k) or "")[:100] for k in ("event", "page", "variant", "lang")}
                 purge_leads()
-                append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact, "consent": PRIVACY_VERSION})
+                append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact, "src": evt["src"], "consent": PRIVACY_VERSION})
             append_private("events.jsonl", evt)      # 연락처와 IP 는 넣지 않는다
         except OSError as e:
             sys.stderr.write("event save: ERR %s\n" % e)
@@ -773,8 +828,8 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json(200, {"ok": True})
 
     def _leads(self):
-        cols = [("ts", "신청 시각(UTC)"), ("phone", "전화번호"), ("email", "이메일"), ("page", "페이지"), ("variant", "시안"), ("lang", "언어"), ("from", "유입"), ("consent", "동의한 안내")]
-        leads = load_leads()
+        cols = [("ts", "신청 시각(UTC)"), ("phone", "전화번호"), ("email", "이메일"), ("page", "페이지"), ("variant", "시안"), ("lang", "언어"), ("src", "유입 / 캠페인 / 소재"), ("consent", "동의한 안내")]
+        leads = [{**r, "src": source_label(r.get("src") or {"from": r.get("from")})} for r in load_leads()]
         esc = lambda v: html_lib.escape(str(v or ""))
         head = "".join(f"<th>{esc(t)}</th>" for _, t in cols)
         body = "".join("<tr>" + "".join(f"<td>{esc(r.get(k))}</td>" for k, _ in cols) + "</tr>" for r in leads)
@@ -786,7 +841,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _privacy(self):
         """신청 폼의 개인정보 안내. 내용을 바꾸면 PRIVACY_VERSION 도 바꿀 것."""
-        en = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("lang", ["ko"])[0] == "en"
+        en = self._pick_lang() == "en"
         insta = '<a href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener">@lash_tryon_app</a>'
         if en:
             title, rows = "Privacy notice", [
@@ -815,10 +870,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _leads_csv(self):
         import csv
-        cols = ["ts", "phone", "email", "page", "variant", "lang", "from", "consent"]
+        cols = ["ts", "phone", "email", "page", "variant", "lang", "source", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "consent"]
         safe = lambda v: "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v   # 엑셀 수식 실행 방지
         out = io.StringIO(); w = csv.writer(out); w.writerow(cols)
         for r in load_leads():
+            src = r.get("src") or {"from": r.get("from")}
+            r = {**r, **src, "source": source_label(src)}
             w.writerow([safe(str(r.get(k) or "")) for k in cols])
         body = out.getvalue().encode("utf-8-sig")
         self.send_response(200)
@@ -835,6 +892,12 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._admin_ok():
                 return
             return {"/admin": self._leads, "/admin/leads.csv": self._leads_csv, "/analytics": self._analytics}[route]()
+        if route in ("", "/index.html"):
+            with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
+                html = f.read()
+            if self._pick_lang() == "en":
+                html = html.replace('<html lang="ko"', '<html lang="en"', 1).replace("let lang='ko'", "let lang='en'", 1)
+            return self._send_html(html)
         if route == "/privacy":
             return self._privacy()
         if self.path.startswith("/api/designs"):
@@ -937,9 +1000,16 @@ class Handler(SimpleHTTPRequestHandler):
 
 
     def _send_html(self, html):
+        if not self._private:
+            html = html.replace("<head>", "<head>" + SOURCE_JS, 1)
+            if APP_ENV == "dev":
+                html = html.replace("</body>", DEV_BANNER + "</body>", 1)
         body = html.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if not self._private:
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("Vary", "Accept-Language, Cookie")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -949,8 +1019,8 @@ class Handler(SimpleHTTPRequestHandler):
         Design: business-app/modern.css — Geist font, green accent, square corners, editorial."""
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
-        lang = qs.get("lang", ["ko"])[0]
-        frm = qs.get("from", ["direct"])[0]
+        lang = self._pick_lang(qs)
+        frm = re.sub(r"[^A-Za-z0-9_.-]", "", qs.get("from", ["direct"])[0])[:40] or "direct"
         if lang not in ("ko", "en"):
             lang = "ko"
 
@@ -1146,8 +1216,8 @@ f'<p class="foot">{t["foot"]}</p>')
 <script>
 var _p="{page}",_f="{frm}",_l="{lang}";
 function _sid(){{var s=sessionStorage.getItem("wl_sid");if(!s){{s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem("wl_sid",s)}};return s}}
-function post(name,data){{return fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{event:name,page:_p,from:_f,lang:_l,sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}})}}
-function ev(name,data){{post(name,data).catch(function(){{}})}}
+function post(name,data){{return fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{src:window._src,event:name,page:_p,from:_f,lang:_l,sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}})}}
+function ev(name,data){{if(window.top!==window)return;post(name,data).catch(function(){{}})}}
 {LEAD_JS}
 ev("waitlist_view");
 function track(action){{ev("waitlist_cta",{{action:action}})}}
@@ -1274,7 +1344,7 @@ __LEAD_JS__function paintGate(){
 }
 // tracking
 function _sid(){var s=sessionStorage.getItem('b_sid');if(!s){s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem('b_sid',s)};return s}
-function post(name,data){return fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'business',lang:getLang(),sid:_sid(),ts:new Date().toISOString()},data||{}))})}
+function post(name,data){return fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({src:window._src,event:name,page:'business',lang:getLang(),sid:_sid(),ts:new Date().toISOString()},data||{}))})}
 function ev(name,data){post(name,data).catch(function(){})}
 ev('business_view');
 // scroll gate
@@ -1340,7 +1410,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         Add ?dev=1 to bypass gate for development."""
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
-        lang = qs.get("lang", ["ko"])[0]
+        lang = self._pick_lang(qs)
         dev = qs.get("dev", ["0"])[0] == "1"
         if lang not in ("ko", "en"):
             lang = "ko"
@@ -1361,7 +1431,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         import re
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
-        lang = qs.get("lang", ["ko"])[0]
+        lang = self._pick_lang(qs)
         variant = qs.get("v", ["a"])[0]
         if lang not in ("ko", "en"):
             lang = "ko"
@@ -1614,7 +1684,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
 (function(){
 var variant='__V__',lang='__L__';
 function _sid(){var s=sessionStorage.getItem('m_sid');if(!s){s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem('m_sid',s)};return s}
-function ev(name,data){fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'main',lang:lang,variant:variant,sid:_sid(),ts:new Date().toISOString()},data||{}))}).catch(function(){})}
+function ev(name,data){fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({src:window._src,event:name,page:'main',lang:lang,variant:variant,sid:_sid(),ts:new Date().toISOString()},data||{}))}).catch(function(){})}
 ev('main_view');
 // scroll-reveal (portfolio stagger-in pattern)
 if(!window.matchMedia('(prefers-reduced-motion:reduce)').matches){
@@ -1748,6 +1818,9 @@ document.querySelectorAll('a[href*="instagram"]').forEach(function(a){a.addEvent
         ga4_js = f"""<script async src="https://www.googletagmanager.com/gtag/js?id={ga4_id}"></script>
 <script>window.dataLayer=window.dataLayer||[];function gtag(){{dataLayer.push(arguments)}}gtag('js',new Date());gtag('config','{ga4_id}',{{page_title:'main',custom_map:{{dimension1:'variant',dimension2:'lang'}}}});gtag('set',{{variant:'{variant}',lang:'{lang}'}});</script>"""
 
+        if APP_ENV != "prod":
+            ga4_js = ""
+
         click_track_js = """<script>
 (function(){
 function sec(el){var s=el.closest('section,.landing-nav,.float-bar,.scroll-gate,.modal-bg,.dashboard-embed');if(!s)return'unknown';return s.id||s.className.split(/\\s/)[0]||'unknown'}
@@ -1757,7 +1830,7 @@ document.addEventListener('click',function(e){
   if(!t)return;
   var d={el:t.tagName.toLowerCase(),id:t.id||undefined,text:label(t),section:sec(t),href:t.href||undefined};
   // self-hosted event
-  fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({event:'click',page:'main',lang:document.documentElement.lang,variant:'__V__',sid:sessionStorage.getItem('m_sid')||'',ts:new Date().toISOString(),click:d})}).catch(function(){});
+  fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({src:window._src,event:'click',page:'main',lang:document.documentElement.lang,variant:'__V__',sid:sessionStorage.getItem('m_sid')||'',ts:new Date().toISOString(),click:d})}).catch(function(){});
   // GA4 event
   if(typeof gtag==='function')gtag('event','click',{event_category:d.section,event_label:d.text,element_id:d.id,element_tag:d.el});
 });
@@ -1788,7 +1861,7 @@ document.addEventListener('click',function(e){
         """Demo page: business intro → dashboard preview → blur gate + lead capture."""
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
-        lang = qs.get("lang", ["ko"])[0]
+        lang = self._pick_lang(qs)
         if lang not in ("ko", "en"):
             lang = "ko"
 
@@ -2010,7 +2083,7 @@ function submitGate(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
         # Sources
         sources = defaultdict(set)
         for sid, evts in sessions.items():
-            src = evts[0].get("from", "direct") if evts else "direct"
+            src = next((source_label(e["src"]) for e in evts if e.get("src")), None) or evts[0].get("from") or "direct"
             sources[src].add(sid)
 
         # Design popularity
@@ -2066,8 +2139,14 @@ function submitGate(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
             prev_count = count
 
         sources_html = ""
+        lead_counts = defaultdict(int)
+        for r in load_leads():
+            lead_counts[source_label(r.get("src") or {"from": r.get("from")})] += 1
         for src, sids in sorted(sources.items(), key=lambda x: -len(x[1])):
-            sources_html += f"<tr><td>{esc(src)}</td><td><b>{len(sids)}</b></td></tr>\n"
+            n = lead_counts.pop(src, 0)
+            sources_html += f"<tr><td>{esc(src)}</td><td><b>{len(sids)}</b></td><td><b>{n}</b></td></tr>\n"
+        for src, n in lead_counts.items():
+            sources_html += f"<tr><td>{esc(src)}</td><td>-</td><td><b>{n}</b></td></tr>\n"
 
         designs_html = ""
         for d, cnt in sorted(design_counts.items(), key=lambda x: -x[1]):
@@ -2098,7 +2177,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:lef
 
 <div class="card"><h2>Funnel</h2>{funnel_html}</div>
 
-<div class="card"><h2>Sources</h2><table><tr><th>from</th><th>visitors</th></tr>{sources_html}</table></div>
+<div class="card"><h2>Sources</h2><table><tr><th>유입 / 캠페인 / 소재</th><th>방문</th><th>신청</th></tr>{sources_html}</table></div>
 
 <div class="card"><h2>Design Popularity</h2><table><tr><th>design</th><th>clicks</th></tr>{designs_html or '<tr><td colspan="2" style="color:#999">no data yet</td></tr>'}</table></div>
 

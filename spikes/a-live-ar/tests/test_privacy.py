@@ -1,5 +1,5 @@
 """신청자 정보 보호 테스트. 실행: python -m unittest discover -s spikes/a-live-ar/tests"""
-import base64, http.client, json, os, stat, sys, tempfile, threading, unittest
+import base64, http.client, json, os, re, stat, sys, tempfile, threading, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import server
@@ -73,6 +73,29 @@ class PrivacyTest(unittest.TestCase):
         self.assertEqual(self.lead(consent=None, method="insta"), 200)   # 연락처 없는 이벤트는 동의가 필요 없다
         self.lead(email="owner@example.com")
         self.assertIn(server.PRIVACY_VERSION, self.req("GET", "/admin/leads.csv", pw=PW)[1])
+
+    def test_language_order(self):
+        def lang(path, **h):
+            return re.search(r'<html lang="(\w+)"', self.req("GET", path, headers={k.replace("_", "-"): v for k, v in h.items()})[1]).group(1)
+        for path in ("/", "/main", "/business", "/waitlist", "/privacy"):
+            self.assertEqual(lang(path), "ko", path)
+            self.assertEqual(lang(path, Accept_Language="ko-KR,ko;q=0.9,en;q=0.8"), "ko", path)
+            self.assertEqual(lang(path, Accept_Language="en-CA,en;q=0.9,ko;q=0.5"), "en", path)
+            self.assertEqual(lang(path, Accept_Language="ja"), "en", path)
+            self.assertEqual(lang(path, Accept_Language="en-US", Cookie="lp_lang=ko"), "ko", path)
+            self.assertEqual(lang(path + "?lang=en", Accept_Language="ko", Cookie="lp_lang=ko"), "en", path)
+        self.assertIn("lp_lang=en", self.req("GET", "/main?lang=en")[2].getheader("Set-Cookie"))
+
+    def test_source_saved_and_cleaned(self):
+        self.lead(email="ad@example.com", src={"utm_source": "instagram", "utm_campaign": "launch", "utm_content": "video1", "evil": "x", "ref": "<b>"})
+        row = json.loads(open(os.path.join(self.tmp.name, "leads.jsonl")).read())
+        self.assertEqual(row["src"], {"utm_source": "instagram", "utm_campaign": "launch", "utm_content": "video1", "ref": "b"})
+        for path in ("/admin", "/analytics", "/admin/leads.csv"):
+            self.assertIn("instagram / launch / video1", self.req("GET", path, pw=PW)[1])
+
+    def test_from_cannot_inject_script(self):
+        body = self.req("GET", "/waitlist?from=%22%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E")[1]
+        self.assertNotIn("alert(1)", body)
 
     def test_old_leads_deleted(self):
         self.lead(email="new@example.com")

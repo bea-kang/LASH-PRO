@@ -642,6 +642,7 @@ async function loadDesigns() {
 function trackEvent(type, data = {}) {
   const evt = {
     event: type,
+    src: window._src,
     sid: sessionId,
     shop: shopId || null,
     from: fromSource,
