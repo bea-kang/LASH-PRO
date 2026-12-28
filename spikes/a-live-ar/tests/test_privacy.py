@@ -10,7 +10,7 @@ PW = "test-password-1234"
 class PrivacyTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        server.DATA_DIR = self.tmp.name; server.ADMIN_PASSWORD = PW
+        server.DATA_DIR = self.tmp.name; server.ADMIN_PASSWORD = PW; server.AUTH_FAIL_DELAY = 0
         class Quiet(server.Handler):
             def log_message(self, *a): pass
         self.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
@@ -65,6 +65,15 @@ class PrivacyTest(unittest.TestCase):
     def test_writes_need_password(self):
         for m, path in (("POST", "/api/designs"), ("POST", "/api/tryon"), ("POST", "/api/feedback"), ("PUT", "/api/designs/1"), ("DELETE", "/api/designs/1")):
             self.assertEqual(self.req(m, path, {})[0], 401, (m, path))
+
+    def test_old_leads_deleted(self):
+        self.lead(email="new@example.com")
+        p = os.path.join(self.tmp.name, "leads.jsonl")
+        with open(p, "a") as f: f.write('{"ts": "2020-01-01T00:00:00Z", "email": "old@example.com"}\n')
+        body = self.req("GET", "/admin", pw=PW)[1]
+        self.assertIn("new@example.com", body); self.assertNotIn("old@example.com", body)
+        with open(p) as f: self.assertNotIn("old@example.com", f.read())
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
 
     def test_bad_input(self):
         self.assertEqual(self.req("POST", "/api/events", b"[1]")[0], 400)

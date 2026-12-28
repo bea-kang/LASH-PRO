@@ -1,0 +1,22 @@
+app = "lash-tryon"
+primary_region = "nrt"
+
+[env]
+  DATA_DIR = "/data"
+
+# 신청자 연락처와 방문 기록. 볼륨은 서버 1대에만 붙으므로 서버를 늘리지 말 것 (fly deploy --ha=false)
+[mounts]
+  source = "lash_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = true
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

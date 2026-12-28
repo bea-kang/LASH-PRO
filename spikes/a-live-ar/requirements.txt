@@ -1,0 +1,5 @@
+requests==2.34.2
+pillow==11.3.0
+numpy==2.4.6
+scipy==1.17.1
+anthropic==0.125.0

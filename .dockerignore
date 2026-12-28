@@ -1,0 +1,11 @@
+*
+!spikes/a-live-ar/requirements.txt
+!spikes/a-live-ar/server.py
+!spikes/a-live-ar/lashcomp.py
+!spikes/a-live-ar/live.js
+!spikes/a-live-ar/index.html
+!spikes/a-live-ar/design.css
+!spikes/a-live-ar/presets
+!business-app/index.html
+!business-app/modern.css
+!business-app/canada.js

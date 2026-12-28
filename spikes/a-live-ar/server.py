@@ -67,6 +67,8 @@ DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(HERE, "runs")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 ADMIN_MIN_LEN = 12
 MAX_EVENT_BYTES = 16 * 1024
+AUTH_FAIL_DELAY = 1.0   # 무차별 대입 늦추기 (초)
+LEAD_KEEP_DAYS = 183     # 신청자 연락처 보관 기간. 지나면 자동 삭제
 _data_lock = threading.Lock()
 # 웹에 공개하는 정적 파일은 이 목록뿐 (소스, runs/, data/, .env 등은 전부 404)
 PUBLIC_FILES = {"/", "/index.html", "/live.js", "/design.css", "/presets/catalog.json"}
@@ -98,8 +100,36 @@ def read_private(name):
     return rows
 
 
+def purge_leads():
+    """보관 기간이 지난 연락처를 지운다. 서버 시작, 새 신청, 목록 조회 때 실행."""
+    path = os.path.join(DATA_DIR, "leads.jsonl")
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - LEAD_KEEP_DAYS * 86400))
+    with _data_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return
+        keep = []
+        for line in lines:
+            try:
+                if str(json.loads(line).get("ts", "")) < cutoff:
+                    continue
+            except (json.JSONDecodeError, AttributeError):
+                pass          # 읽을 수 없는 줄은 지우지 않고 남긴다
+            keep.append(line)
+        if len(keep) == len(lines):
+            return
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(keep)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
+
+
 def load_leads():
     """신청자 목록, 최신순. 분리 전 events.jsonl 에 섞여 있던 연락처도 함께 읽는다."""
+    purge_leads()
     rows = read_private("leads.jsonl") + [e for e in read_private("events.jsonl") if e.get("phone") or e.get("email")]
     return sorted(rows, key=lambda r: str(r.get("ts", "")), reverse=True)
 
@@ -679,7 +709,7 @@ class Handler(SimpleHTTPRequestHandler):
                 given = b""
             if hmac.compare_digest(given, ADMIN_PASSWORD.encode("utf-8")):
                 return True
-            time.sleep(1)   # 무차별 대입 늦추기
+            time.sleep(AUTH_FAIL_DELAY)
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="LASH PRO admin", charset="UTF-8"')
         self.send_header("Content-Length", "0")
@@ -700,6 +730,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if any(contact.values()):
                 lead = {k: str(evt.get(k) or "")[:100] for k in ("event", "page", "variant", "lang", "from")}
+                purge_leads()
                 append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact})
             append_private("events.jsonl", evt)      # 연락처와 IP 는 넣지 않는다
         except OSError as e:
@@ -2208,6 +2239,7 @@ if __name__ == "__main__":
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     print(f"vision/json: {VISION_PROVIDER} ({ANTHROPIC_VISION_MODEL if VISION_PROVIDER == 'anthropic' else OPENAI_VISION_MODEL})", flush=True)
     print(f"spike A/B on {'https' if https else 'http'}://localhost:{port}  (openai key: {'yes' if os.environ.get('OPENAI_API_KEY') else 'NO'} [vision {OPENAI_VISION_MODEL}, points {OPENAI_POINTS_MODEL}/{OPENAI_POINTS_EFFORT}], gemini: {'yes' if os.environ.get('GEMINI_API_KEY') else 'NO'} [{GEMINI_IMAGE_MODEL}], openai: {'yes' if os.environ.get('OPENAI_API_KEY') else 'NO'} [{OPENAI_IMAGE_MODEL}])", flush=True)
+    purge_leads()
     if len(ADMIN_PASSWORD) < ADMIN_MIN_LEN:
         print("ADMIN_PASSWORD 없음(또는 12자 미만): 신청자 목록과 통계는 배포 서버에서 잠깁니다", flush=True)
     srv.serve_forever()
