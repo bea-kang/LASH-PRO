@@ -26,7 +26,7 @@ class PrivacyTest(unittest.TestCase):
         return r.status, data.decode("utf-8", "replace"), r
 
     def lead(self, **kw):
-        return self.req("POST", "/api/events", {"event": "main_lead", "page": "main", "sid": "s1", **kw})[0]
+        return self.req("POST", "/api/events", {"event": "main_lead", "page": "main", "sid": "s1", "consent": True, **kw})[0]
 
     def test_contact_split_from_events(self):
         self.assertEqual(self.lead(phone="010-0000-1111", email="owner@example.com"), 200)
@@ -59,12 +59,20 @@ class PrivacyTest(unittest.TestCase):
             for m in ("GET", "HEAD"): self.assertEqual(self.req(m, path)[0], 404, (m, path))
 
     def test_public_pages_still_work(self):
-        for path in ("/", "/live.js", "/design.css", "/presets/catalog.json", "/api/designs", "/main?v=a", "/main?v=b", "/business", "/waitlist"):
+        for path in ("/", "/live.js", "/design.css", "/presets/catalog.json", "/api/designs", "/main?v=a", "/main?v=b", "/business", "/waitlist", "/privacy", "/privacy?lang=en"):
             self.assertEqual(self.req("GET", path)[0], 200, path)
 
     def test_writes_need_password(self):
         for m, path in (("POST", "/api/designs"), ("POST", "/api/tryon"), ("POST", "/api/feedback"), ("PUT", "/api/designs/1"), ("DELETE", "/api/designs/1")):
             self.assertEqual(self.req(m, path, {})[0], 401, (m, path))
+
+    def test_contact_needs_consent_and_valid_format(self):
+        for bad in ({"consent": False}, {"consent": None}, {"consent": "true"}, {"email": "nope"}, {"phone": "123"}):
+            self.assertEqual(self.lead(**{"email": "owner@example.com", **bad}), 400, bad)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "leads.jsonl")))
+        self.assertEqual(self.lead(consent=None, method="insta"), 200)   # 연락처 없는 이벤트는 동의가 필요 없다
+        self.lead(email="owner@example.com")
+        self.assertIn(server.PRIVACY_VERSION, self.req("GET", "/admin/leads.csv", pw=PW)[1])
 
     def test_old_leads_deleted(self):
         self.lead(email="new@example.com")
@@ -79,7 +87,7 @@ class PrivacyTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/api/events", b"[1]")[0], 400)
         self.assertEqual(self.req("POST", "/api/events", b"nope")[0], 400)
         self.assertEqual(self.req("POST", "/api/events", b"x" * 20000)[0], 413)
-        self.lead(email="<script>alert(1)</script>", phone="=1+1")
+        self.assertEqual(self.lead(email="<script>alert(1)</script>@x.co", phone="=1+1 000 0000"), 200)
         self.assertNotIn("<script>alert", self.req("GET", "/admin", pw=PW)[1])
         self.assertIn("'=1+1", self.req("GET", "/admin/leads.csv", pw=PW)[1])
 

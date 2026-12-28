@@ -68,11 +68,37 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 ADMIN_MIN_LEN = 12
 MAX_EVENT_BYTES = 16 * 1024
 AUTH_FAIL_DELAY = 1.0   # 무차별 대입 늦추기 (초)
+PRIVACY_VERSION = "2026-12-29"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
 LEAD_KEEP_DAYS = 183     # 신청자 연락처 보관 기간. 지나면 자동 삭제
 _data_lock = threading.Lock()
 # 웹에 공개하는 정적 파일은 이 목록뿐 (소스, runs/, data/, .env 등은 전부 404)
 PUBLIC_FILES = {"/", "/index.html", "/live.js", "/design.css", "/presets/catalog.json"}
 PUBLIC_IMAGES = re.compile(r"^/(presets|presets/baked|uploads)/[A-Za-z0-9_-][A-Za-z0-9._-]*\.(png|jpe?g|webp)$")
+
+
+CONSENT = {
+    "ko": {"label": '(필수) 출시 안내를 받기 위한 <a href="/privacy?lang=ko" target="_blank" rel="noopener">개인정보 수집·이용</a>에 동의합니다. 6개월 보관 후 삭제돼요.',
+           "err": "저장하지 못했어요. 입력한 내용을 확인하고 다시 시도해 주세요."},
+    "en": {"label": '(Required) I agree to the <a href="/privacy?lang=en" target="_blank" rel="noopener">collection and use of my contact details</a> for launch updates. Deleted after 6 months.',
+           "err": "We couldn't save this. Please check your details and try again."},
+}
+CONSENT_CSS = """
+label.consent{display:flex;align-items:flex-start;gap:8px;margin:4px 0 14px;text-align:left;font-size:12px;line-height:1.55;color:#60645d;cursor:pointer}
+label.consent input[type=checkbox]{flex:none;display:block;width:18px;height:18px;min-height:0;margin:1px 0 0;padding:0;accent-color:#356f00}
+label.consent a{color:inherit;text-decoration:underline}
+.lead-err{margin:0 0 10px;font-size:13px;line-height:1.5;color:#b3261e;text-align:left}.lead-err:empty{display:none}
+form button[disabled]{opacity:.55;cursor:default}
+"""
+# 서버가 저장했다고 답할 때만 완료 화면을 보여준다. post(name,data) 는 각 페이지가 정의.
+LEAD_JS = """
+function sendLead(form,name,data,done,errText){
+  var b=form.querySelector('button[type=submit]'),er=form.querySelector('.lead-err');
+  if(b.disabled||!form.consent.checked)return;
+  b.disabled=true;er.textContent='';data.consent=true;
+  post(name,data).then(function(r){if(!r.ok)throw new Error(r.status);form.classList.add('hide');done.classList.add('show')})
+    .catch(function(){er.textContent=errText}).then(function(){b.disabled=false});
+}
+"""
 
 
 def append_private(name, row):
@@ -727,11 +753,19 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return self._json(400, {"error": "invalid event"})
         contact = {k: str(evt.pop(k) or "").strip()[:200] for k in ("phone", "email") if k in evt}
+        consent = evt.pop("consent", None) is True
+        if any(contact.values()):
+            if not consent:
+                return self._json(400, {"error": "consent required"})
+            if contact.get("email") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", contact["email"]):
+                return self._json(400, {"error": "invalid email"})
+            if contact.get("phone") and len(re.sub(r"\D", "", contact["phone"])) < 7:
+                return self._json(400, {"error": "invalid phone"})
         try:
             if any(contact.values()):
                 lead = {k: str(evt.get(k) or "")[:100] for k in ("event", "page", "variant", "lang", "from")}
                 purge_leads()
-                append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact})
+                append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact, "consent": PRIVACY_VERSION})
             append_private("events.jsonl", evt)      # 연락처와 IP 는 넣지 않는다
         except OSError as e:
             sys.stderr.write("event save: ERR %s\n" % e)
@@ -739,7 +773,7 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json(200, {"ok": True})
 
     def _leads(self):
-        cols = [("ts", "신청 시각(UTC)"), ("phone", "전화번호"), ("email", "이메일"), ("page", "페이지"), ("variant", "시안"), ("lang", "언어"), ("from", "유입")]
+        cols = [("ts", "신청 시각(UTC)"), ("phone", "전화번호"), ("email", "이메일"), ("page", "페이지"), ("variant", "시안"), ("lang", "언어"), ("from", "유입"), ("consent", "동의한 안내")]
         leads = load_leads()
         esc = lambda v: html_lib.escape(str(v or ""))
         head = "".join(f"<th>{esc(t)}</th>" for _, t in cols)
@@ -748,11 +782,40 @@ class Handler(SimpleHTTPRequestHandler):
 <meta name="robots" content="noindex"><title>LASH PRO 신청자</title>
 <style>body{{font-family:-apple-system,system-ui,sans-serif;margin:0 auto;padding:24px 16px;max-width:960px;background:#f4f4f2;color:#0d0e0f}}h1{{font-size:22px;margin:0 0 4px}}p{{color:#5c5f5a;font-size:14px}}a{{color:#357000}}div{{overflow-x:auto;background:#fff;border:1px solid #d7d9d2}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid #e6e7e2;white-space:nowrap}}</style></head><body>
 <h1>신청자 {len(leads)}명</h1><p><a href="/admin/leads.csv">CSV 내려받기</a> · <a href="/analytics">방문 통계</a></p>
-<div><table><tr>{head}</tr>{body or '<tr><td colspan="7">아직 신청이 없어요.</td></tr>'}</table></div></body></html>""")
+<div><table><tr>{head}</tr>{body or '<tr><td colspan="8">아직 신청이 없어요.</td></tr>'}</table></div></body></html>""")
+
+    def _privacy(self):
+        """신청 폼의 개인정보 안내. 내용을 바꾸면 PRIVACY_VERSION 도 바꿀 것."""
+        en = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("lang", ["ko"])[0] == "en"
+        insta = '<a href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener">@lash_tryon_app</a>'
+        if en:
+            title, rows = "Privacy notice", [
+                ("What we collect", "Email address, and phone number where the form asks for it. We also save the time you signed up, the page and language you used, and how you arrived."),
+                ("Why", "To tell you about the LASH PRO launch and early customer offers."),
+                ("How long", "6 months from sign-up, then deleted. Ask us and we will delete it sooner. Automatic backups may keep a copy for up to 5 more days."),
+                ("Where it is stored", "On an encrypted disk at our hosting provider, Fly.io, Inc. (USA), in its Tokyo, Japan region. It is sent over an encrypted connection when you submit the form."),
+                ("Usage records", "We record page views and clicks without your contact details. The main landing page also uses Google Analytics."),
+                ("Camera", "The live try-on runs in your browser. Your face video is not sent to our server."),
+                ("Your choice", "You can decline. We just will not be able to send you launch updates."),
+                ("Contact", "To view, correct or delete your details, message " + insta + " on Instagram.")]
+        else:
+            title, rows = "개인정보 수집·이용 안내", [
+                ("수집 항목", "이메일, 전화번호(입력란이 있는 폼만). 신청 시각, 신청한 페이지와 언어, 유입 경로도 함께 저장해요."),
+                ("이용 목적", "LASH PRO 출시 소식과 초기 고객 혜택 안내"),
+                ("보관 기간", "신청일부터 6개월 보관한 뒤 삭제해요. 요청하면 그 전에도 삭제합니다. 자동 백업에는 최대 5일 더 남을 수 있어요."),
+                ("보관 장소(국외)", "호스팅 업체 Fly.io, Inc.(미국)의 일본 도쿄 서버에 암호화된 디스크로 보관해요. 신청 버튼을 누를 때 암호화된 연결로 전송됩니다."),
+                ("이용 기록", "방문과 클릭 기록은 연락처 없이 저장해요. 메인 랜딩 페이지는 Google Analytics도 사용합니다."),
+                ("카메라", "라이브 체험은 내 브라우저 안에서만 처리돼요. 얼굴 영상은 서버로 보내지 않습니다."),
+                ("동의를 거부할 권리", "동의하지 않아도 돼요. 다만 출시 안내를 보내드릴 수 없습니다."),
+                ("문의", "열람·수정·삭제를 원하면 인스타그램 " + insta + " 로 메시지를 보내주세요.")]
+        body = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
+        return self._send_html(f"""<!doctype html><html lang="{'en' if en else 'ko'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LASH PRO · {title}</title>
+<style>body{{font-family:Pretendard,-apple-system,system-ui,sans-serif;margin:0 auto;padding:32px 20px 64px;max-width:640px;background:#f4f4f2;color:#0d0e0f;line-height:1.65}}h1{{font-size:24px;margin:0 0 4px}}small{{color:#60645d}}dt{{font-weight:700;margin-top:22px}}dd{{margin:4px 0 0;color:#3c3f3a}}a{{color:#356f00}}</style></head><body>
+<h1>{title}</h1><small>LASH PRO · {PRIVACY_VERSION}</small><dl>{body}</dl></body></html>""")
 
     def _leads_csv(self):
         import csv
-        cols = ["ts", "phone", "email", "page", "variant", "lang", "from"]
+        cols = ["ts", "phone", "email", "page", "variant", "lang", "from", "consent"]
         safe = lambda v: "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v   # 엑셀 수식 실행 방지
         out = io.StringIO(); w = csv.writer(out); w.writerow(cols)
         for r in load_leads():
@@ -772,6 +835,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._admin_ok():
                 return
             return {"/admin": self._leads, "/admin/leads.csv": self._leads_csv, "/analytics": self._analytics}[route]()
+        if route == "/privacy":
+            return self._privacy()
         if self.path.startswith("/api/designs"):
             from urllib.parse import urlparse, parse_qs
             qs = parse_qs(urlparse(self.path).query)
@@ -1066,6 +1131,7 @@ f'<a class="ghost" href="{cta_url}" target="_blank" rel="noopener" onclick="trac
 f'<div class="lead" id="leadBox"><h3>{t["lead_h"]}</h3><p>{t["lead_p"]}</p>'
 f'<form id="leadForm" onsubmit="return submitLead(event)"><input type="tel" name="phone" placeholder="{t["lead_phone"]}" required>'
 f'<input type="email" name="email" placeholder="{t["lead_email"]}" required>'
+f'<label class="consent"><input type="checkbox" name="consent" required><span>{CONSENT[lang]["label"]}</span></label><p class="lead-err" role="alert"></p>'
 f'<button type="submit">{t["lead_btn"]}</button></form>'
 f'<div class="lead-ok" id="leadOk">{t["lead_ok"]}</div></div>'
 f'<p class="foot">{t["foot"]}</p>')
@@ -1073,17 +1139,19 @@ f'<p class="foot">{t["foot"]}</p>')
         html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Lash Pro{"" if page == "consumer" else " for Studios"}</title>
-<style>{css}</style></head><body>
+<style>{css}{CONSENT_CSS}</style></head><body>
 <nav class="top"><a href="/business?lang={lang}" class="logo">LASH PRO</a>
 <div class="lang"><a href="/{slug}?lang=ko&from={frm}" class="{ko_on}">KO</a><a href="/{slug}?lang=en&from={frm}" class="{en_on}">EN</a></div></nav>
 <div class="wrap">{body}</div>
 <script>
 var _p="{page}",_f="{frm}",_l="{lang}";
 function _sid(){{var s=sessionStorage.getItem("wl_sid");if(!s){{s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem("wl_sid",s)}};return s}}
-function ev(name,data){{fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{event:name,page:_p,from:_f,lang:_l,sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}}).catch(function(){{}})}}
+function post(name,data){{return fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{event:name,page:_p,from:_f,lang:_l,sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}})}}
+function ev(name,data){{post(name,data).catch(function(){{}})}}
+{LEAD_JS}
 ev("waitlist_view");
 function track(action){{ev("waitlist_cta",{{action:action}})}}
-function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.value.trim();var email=f.email.value.trim();if(!phone||!email)return false;ev("waitlist_lead",{{phone:phone,email:email}});f.classList.add("hide");document.getElementById("leadOk").classList.add("show");return false}}
+function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.value.trim();var email=f.email.value.trim();if(!phone||!email)return false;sendLead(f,"waitlist_lead",{{phone:phone,email:email}},document.getElementById("leadOk"),{json.dumps(CONSENT[lang]["err"], ensure_ascii=False)});return false}}
 </script></body></html>"""
         return self._send_html(html)
 
@@ -1139,7 +1207,7 @@ function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
 .modal .mclose{position:absolute;top:12px;right:12px;background:transparent;border:0;font-size:18px;color:var(--muted);cursor:pointer;width:32px;height:32px;min-height:0}
 .modal .mok{display:none;padding:14px;background:#e6eddc;color:var(--green);font:500 14px var(--ui);margin-top:8px}
 .modal .mok.show{display:block}.modal form.hide{display:none}
-</style>
+""" + CONSENT_CSS + """</style>
 """
 
         # -- Gate + exit modal HTML (injected before </body>)
@@ -1153,6 +1221,8 @@ function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
 <form id="gateForm">
 <input type="tel" name="phone" id="gatePhone" required>
 <input type="email" name="email" id="gateEmail" required>
+<label class="consent"><input type="checkbox" name="consent" required><span></span></label>
+<p class="lead-err" role="alert"></p>
 <button type="submit" class="gbtn" id="gateBtn"></button>
 </form>
 <a class="gate-insta" id="gateInsta" href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener"></a>
@@ -1168,6 +1238,8 @@ function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
 <p id="exitSub"></p>
 <form id="exitForm">
 <input type="email" name="email" id="exitEmail" required>
+<label class="consent"><input type="checkbox" name="consent" required><span></span></label>
+<p class="lead-err" role="alert"></p>
 <button type="submit" class="mbtn" id="exitBtn"></button>
 </form>
 <a class="minsta" id="exitInsta" href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener"></a>
@@ -1181,8 +1253,9 @@ var gateText={
   ko:{h:'최초 고객은 무료로 시작해요',p:'지금 이메일만 남기면, 출시와 동시에\\n무료로 사용할 수 있어요.',phone:'가게 전화번호',email:'이메일',btn:'최초 고객으로 시작하기',ok:'등록 완료! 출시되면 가장 먼저 연락드릴게요.',insta:'인스타 팔로우로 소식 받기',exitH:'출시되면 가장 먼저 알려드릴게요',exitSub:'이메일을 남기거나, 인스타를 팔로우하세요.',exitEmail:'이메일',exitBtn:'알림 받기',exitInsta:'인스타 팔로우하기',exitOk:'등록 완료!'},
   en:{h:'First customers get it free',p:'Leave your email and get free access\\nas soon as we launch.',phone:'Studio phone number',email:'Email',btn:'Join as a founding customer',ok:"You're in! We'll reach out first when we launch.",insta:'Follow on Instagram for updates',exitH:"We'll let you know first",exitSub:'Leave your email or follow us on Instagram.',exitEmail:'Email',exitBtn:'Notify me',exitInsta:'Follow on Instagram',exitOk:"You're in!"}
 };
+var consentText=__CONSENT__;
 function getLang(){return document.documentElement.lang==='en'?'en':'ko'}
-function paintGate(){
+__LEAD_JS__function paintGate(){
   var t=gateText[getLang()];
   document.getElementById('gateH').textContent=t.h;
   document.getElementById('gateP').textContent=t.p.replace(/\\\\n/g,'\\n');
@@ -1197,10 +1270,12 @@ function paintGate(){
   document.getElementById('exitBtn').textContent=t.exitBtn;
   document.getElementById('exitInsta').textContent=t.exitInsta;
   document.getElementById('exitOk').textContent=t.exitOk;
+  document.querySelectorAll('.consent span').forEach(function(el){el.innerHTML=consentText[getLang()].label});
 }
 // tracking
 function _sid(){var s=sessionStorage.getItem('b_sid');if(!s){s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem('b_sid',s)};return s}
-function ev(name,data){fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'business',lang:getLang(),sid:_sid(),ts:new Date().toISOString()},data||{}))}).catch(function(){})}
+function post(name,data){return fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'business',lang:getLang(),sid:_sid(),ts:new Date().toISOString()},data||{}))})}
+function ev(name,data){post(name,data).catch(function(){})}
 ev('business_view');
 // scroll gate
 var gateEl=document.getElementById('scrollGate');
@@ -1222,17 +1297,18 @@ document.addEventListener('click',function(e){
 // gate form
 document.getElementById('gateForm').addEventListener('submit',function(e){
   e.preventDefault();var ph=this.phone.value.trim(),em=this.email.value.trim();
-  if(!ph||!em)return;ev('business_lead',{phone:ph,email:em});
-  this.classList.add('hide');document.getElementById('gateOk').classList.add('show');
+  if(!ph||!em)return;sendLead(this,'business_lead',{phone:ph,email:em},document.getElementById('gateOk'),consentText[getLang()].err);
 });
 document.getElementById('gateInsta').addEventListener('click',function(){ev('business_lead',{method:'insta'})});
 // exit intent
 var _exitShown=false;
-function showExit(){if(_exitShown||sessionStorage.getItem('b_exit'))return;_exitShown=true;sessionStorage.setItem('b_exit','1');document.getElementById('exitModal').classList.add('show');ev('business_exit_show')}
+var _privacyAt=0;   // 개인정보 안내를 새 탭으로 볼 때는 이탈로 세지 않음
+document.addEventListener('click',function(e){if(e.target.closest('.consent a'))_privacyAt=Date.now()});
+function showExit(){if(Date.now()-_privacyAt<3000||_exitShown||sessionStorage.getItem('b_exit'))return;_exitShown=true;sessionStorage.setItem('b_exit','1');document.getElementById('exitModal').classList.add('show');ev('business_exit_show')}
 document.getElementById('exitClose').addEventListener('click',function(){document.getElementById('exitModal').classList.remove('show')});
 document.getElementById('exitForm').addEventListener('submit',function(e){
   e.preventDefault();var em=this.email.value.trim();if(!em)return;
-  ev('business_exit_lead',{email:em,method:'email'});this.classList.add('hide');document.getElementById('exitOk').classList.add('show');
+  sendLead(this,'business_exit_lead',{email:em,method:'email'},document.getElementById('exitOk'),consentText[getLang()].err);
 });
 document.getElementById('exitInsta').addEventListener('click',function(){ev('business_exit_lead',{method:'insta'})});
 document.addEventListener('mouseout',function(e){if(!e.relatedTarget&&e.clientY<5)showExit()});
@@ -1243,6 +1319,8 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
 })();
 </script>
 """
+
+        gate_html = gate_html.replace("__CONSENT__", json.dumps(CONSENT, ensure_ascii=False)).replace("__LEAD_JS__", LEAD_JS)
 
         # Assemble: inject modern.css + gate CSS before </head>, gate HTML before </body>
         html = base_html.replace("</head>", modern_block + gate_css + "</head>")
@@ -1423,9 +1501,9 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         # Fix gate form submit: email only (no phone check)
         gate = gate.replace(
             "var ph=this.phone.value.trim(),em=this.email.value.trim();\n"
-            "  if(!ph||!em)return;ev('main_lead',{phone:ph,email:em});",
+            "  if(!ph||!em)return;sendLead(this,'main_lead',{phone:ph,email:em},",
             "var em=this.email.value.trim();\n"
-            "  if(!em)return;ev('main_lead',{email:em});"
+            "  if(!em)return;sendLead(this,'main_lead',{email:em},"
         )
         # Remove gatePhone reference from paintGate (element was removed)
         gate = gate.replace(
