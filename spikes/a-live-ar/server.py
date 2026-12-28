@@ -51,6 +51,42 @@ load_dotenv()
 VISION_PROVIDER = os.environ.get("VISION_PROVIDER", "anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "openai")
 ANTHROPIC_VISION_MODEL = os.environ.get("ANTHROPIC_VISION_MODEL", "claude-opus-5")
 
+# ---- Design storage (JSON file, persists across restarts) ----
+DESIGNS_FILE = os.path.join(HERE, "data", "designs.json")
+
+
+def load_designs():
+    try:
+        with open(DESIGNS_FILE) as f:
+            designs = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    # Backfill shop_id for existing designs
+    for d in designs:
+        if "shop_id" not in d:
+            d["shop_id"] = "default"
+    return designs
+
+
+def save_designs(designs):
+    os.makedirs(os.path.dirname(DESIGNS_FILE), exist_ok=True)
+    with open(DESIGNS_FILE, "w") as f:
+        json.dump(designs, f, ensure_ascii=False, indent=1)
+
+
+def design_out(d):
+    """Internal design dict -> API response dict."""
+    o = {k: d[k] for k in ("id", "name", "description", "lashmap", "created_at", "shop_id") if k in d}
+    if d.get("image_file"):
+        o["image_url"] = "/uploads/" + d["image_file"]
+    if d.get("sprite"):
+        s = d["sprite"]
+        o["sprite"] = {k: s[k] for k in ("inner", "outer", "w", "up", "ref_lash") if k in s}
+        if s.get("png_file"):
+            o["sprite"]["png_url"] = "/uploads/" + s["png_file"]
+    return o
+
+
 LASHMAP_SCHEMA = {
     "type": "object",
     "properties": {
@@ -474,12 +510,83 @@ def judge_result(ref_b64, ref_mime, out_b64, out_mime, crop_left=True):
         return None
 
 
+def _auto_sprite(b64, mt, lashmap, design_id, uploads_dir):
+    """Auto-generate sprite PNG + anchors from a lash reference photo.
+    1. Use eyepoints() to get precise 5-point root line
+    2. Run lashcomp.rect_sprite() to extract the flattened (u,v) sprite
+    3. Save PNG to uploads/ and return metadata dict."""
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+        W, H = img.size
+        # If product strip with worn eye, we'd already have re-processed — use whatever lashmap has
+        m = lashmap
+        # Get crop of the eye region for precise point detection
+        ix, iy = m.get("inner_corner_x", 0.3), m.get("inner_corner_y", 0.5)
+        ox, oy = m.get("outer_corner_x", 0.7), m.get("outer_corner_y", 0.5)
+        if ix == 0 and iy == 0 and ox == 0 and oy == 0:
+            return None
+        # Crop around the eye for 2nd-pass precise detection
+        eye_w = ((ox - ix) ** 2 + (oy - iy) ** 2) ** 0.5 * max(W, H)
+        cx, cy = (ix + ox) / 2 * W, (iy + oy) / 2 * H
+        cw = min(W, eye_w * 2.2)
+        ch = min(H, cw * 0.7)
+        x0 = max(0, min(W - cw, cx - cw / 2))
+        y0 = max(0, min(H - ch, cy - ch * 0.55))
+        crop = img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch)))
+        scale = max(1, 1024 / cw)
+        crop = crop.resize((int(cw * scale), int(ch * scale)), Image.LANCZOS)
+        buf = io.BytesIO()
+        crop.save(buf, "JPEG", quality=90)
+        crop_b64 = base64.b64encode(buf.getvalue()).decode()
+        pts = eyepoints(crop_b64, "image/jpeg", lower=bool(m.get("lower_lashes")))
+        # Map back to full image coords
+        def back(nx, ny):
+            return (x0 + nx * cw, y0 + ny * ch)
+        eye = {
+            "inner": back(pts["inner_corner_x"], pts["inner_corner_y"]),
+            "outer": back(pts["outer_corner_x"], pts["outer_corner_y"]),
+            "root": [back(pts[f"root_x{j}"], pts[f"root_y{j}"]) for j in range(5)],
+        }
+        if f"lower_x0" in pts:
+            eye["lower"] = [back(pts[f"lower_x{j}"], pts[f"lower_y{j}"]) for j in range(5)]
+        t0 = time.time()
+        up = lashcomp.rect_sprite(img, eye, "root")
+        sprite_file = design_id + "_sprite.png"
+        with open(os.path.join(uploads_dir, sprite_file), "wb") as f:
+            f.write(up["png"])
+        result = {
+            "png_file": sprite_file,
+            "inner": up["inner"],
+            "outer": up["outer"],
+            "w": up["w"],
+            "up": up["up"],
+            "ref_lash": up["ref_lash"],
+        }
+        sys.stderr.write("auto_sprite %s: %.1fs alpha %.3f\n" % (design_id, time.time() - t0, up["alpha_mean"]))
+        return result
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("auto_sprite: ERR %s\n" % e)
+        import traceback
+        traceback.print_exc()
+        return None
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=HERE, **kw)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.end_headers()
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -489,7 +596,61 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        if self.path.startswith("/api/designs"):
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            shop = qs.get("shop", [None])[0]
+            designs = load_designs()
+            if shop:
+                designs = [d for d in designs if d.get("shop_id") == shop]
+            return self._json(200, [design_out(d) for d in designs])
+        if self.path == "/analytics":
+            return self._analytics()
+        if self.path.startswith("/waitlist"):
+            return self._waitlist("consumer")
+        if self.path.startswith("/main"):
+            return self._main()
+        if self.path.startswith("/business"):
+            return self._business()
+        if self.path.startswith("/demo"):
+            # redirect /demo → /business (preserve query string)
+            from urllib.parse import urlparse, parse_qs, urlencode
+            qs = parse_qs(urlparse(self.path).query)
+            target = "/business" + ("?" + urlencode(qs, doseq=True) if qs else "")
+            self.send_response(301)
+            self.send_header("Location", target)
+            self.end_headers()
+            return
+        if self.path == "/qa":
+            qa_html = os.path.join(HERE, "..", "eval", "reports", "qa", "index.html")
+            if os.path.exists(qa_html):
+                with open(qa_html, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            return self._json(404, {"error": "QA report not found. Run: python3 spikes/eval/qa_report.py"})
+        return super().do_GET()
+
     def do_POST(self):
+        if self.path == "/api/events":
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                evt = json.loads(self.rfile.read(n))
+                evt["_ip"] = self.client_address[0]
+                events_dir = os.path.join(HERE, "runs")
+                os.makedirs(events_dir, exist_ok=True)
+                with open(os.path.join(events_dir, "events.jsonl"), "a") as f:
+                    f.write(json.dumps(evt, ensure_ascii=False) + "\n")
+                return self._json(200, {"ok": True})
+            except Exception as e:
+                return self._json(400, {"error": str(e)})
+        if self.path == "/api/designs":
+            return self._create_design()
         if self.path == "/api/tryon":
             return self.do_tryon()
         if self.path == "/api/feedback":
@@ -543,6 +704,1183 @@ class Handler(SimpleHTTPRequestHandler):
             sys.stderr.write("lashmap: ERR %s\n" % e)
             return self._json(500, {"error": str(e)})
 
+
+    def _send_html(self, html):
+        body = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _waitlist(self, page):
+        """Server-rendered landing page: consumer (/waitlist) or business (/business).
+        Design: business-app/modern.css — Geist font, green accent, square corners, editorial."""
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        lang = qs.get("lang", ["ko"])[0]
+        frm = qs.get("from", ["direct"])[0]
+        if lang not in ("ko", "en"):
+            lang = "ko"
+
+        INSTA_PROFILE = "https://instagram.com/lash_tryon_app"  # TODO: 실제 계정으로 교체
+        INSTA_DM = "https://ig.me/m/lash_tryon_app"             # TODO: 실제 계정으로 교체
+        APP_URL = "/"
+        slug = "waitlist" if page == "consumer" else "business"
+        ko_on = "on" if lang == "ko" else ""
+        en_on = "on" if lang == "en" else ""
+
+        C = {
+            "consumer": {
+                "ko": {
+                    "title": "예약 전에,\n내 눈에서 먼저.",
+                    "sub": "카메라만 켜면 실시간으로 속눈썹을 입혀볼 수 있어요.",
+                    "how": "이렇게 동작해요",
+                    "s1": "카메라를 켜면", "s2": "원하는 디자인을 고르면", "s3": "내 눈 위에 실시간으로",
+                    "phone_title": "예약 전에,<br>내 눈에서 먼저.",
+                    "phone_sub": "실제 속눈썹 디자인을 라이브로 입혀보세요.",
+                    "phone_cta": "라이브 체험하기",
+                    "hint": "시술 후 후회, 이제 그만. 미리 보고 고르면 만족도가 달라요.",
+                    "cta": "팔로우하고 출시 알림 받기",
+                    "cta2": "지금 바로 체험해보기",
+                    "foot": "곧 출시 예정 · 팔로우하면 가장 먼저 알려드려요",
+                },
+                "en": {
+                    "title": "See it on your eyes\nbefore you book.",
+                    "sub": "Just open your camera — try lash designs on in real time.",
+                    "how": "How it works",
+                    "s1": "Open your camera", "s2": "Pick a lash design", "s3": "See it live on your eyes",
+                    "phone_title": "See it on your eyes<br>before you book.",
+                    "phone_sub": "Try real lash designs on live video.",
+                    "phone_cta": "Start live try-on",
+                    "hint": "No more post-appointment regrets. Preview first, choose with confidence.",
+                    "cta": "Follow for launch updates",
+                    "cta2": "Try the demo now",
+                    "foot": "Launching soon · Follow to be the first to know",
+                },
+            },
+            "business": {
+                "ko": {
+                    "title": "우리 샵만의 링크로\n<em>디자인을 라이브 체험</em>하고\n바로 예약할 수 있어요",
+                    "b1": "1인샵의 상담시간을 최소화하고 서비스에 집중할 수 있어요.",
+                    "b2": "빠르게 디자인을 체험하고 예약 전환율을 높일 수 있어요.",
+                    "cta": "데모 사이트 보기",
+                    "cta2": "출시 알림 받기",
+                    "lead_h": "서비스 완성 후 연락드릴게요",
+                    "lead_p": "가게용 번호와 이메일을 남겨주시면 최초 고객용 30일 무료 데모를 보내드려요.",
+                    "lead_phone": "가게 전화번호",
+                    "lead_email": "이메일",
+                    "lead_btn": "알림 신청하기",
+                    "lead_ok": "신청 완료! 출시되면 가장 먼저 연락드릴게요.",
+                    "foot": "속눈썹 샵 전용",
+                },
+                "en": {
+                    "title": "Your salon's own link —\ncustomers <em>try designs live</em>\nand book instantly",
+                    "b1": "Solo studio owners: minimize consultation time and focus on your craft.",
+                    "b2": "Easy try-on experience that quickly boosts your booking conversion rate.",
+                    "cta": "View demo site",
+                    "cta2": "Get launch updates",
+                    "lead_h": "We'll reach out when it's ready",
+                    "lead_p": "Leave your studio number and email — we'll send you a free 30-day demo as one of our first partners.",
+                    "lead_phone": "Studio phone number",
+                    "lead_email": "Email",
+                    "lead_btn": "Get notified",
+                    "lead_ok": "You're in! We'll contact you first when we launch.",
+                    "foot": "For lash studios",
+                },
+            },
+        }
+        t = C[page][lang]
+        cta_url = INSTA_PROFILE if page == "consumer" else INSTA_DM
+        cta_action = "follow" if page == "consumer" else "dm"
+
+        # -- CSS: modern.css 토큰 싱크 (Geist, green accent, square corners, dot bg) --
+        css = """@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;900&family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
+@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css');
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--ink:#0d0e0f;--muted:#60645d;--bg:#f4f4f2;--paper:#ffffff;--green:#356f00;--rose:#e8eddf;--line:#d1d4cc;--ui:'Geist','Inter','Pretendard',sans-serif;--display:'Geist','Inter Tight','Pretendard',sans-serif;--mono:'Geist Mono','Pretendard',monospace}
+body{font:14px/1.65 var(--ui);background-color:var(--bg);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='1' cy='1' r='.65' fill='%23d7d9d2'/%3E%3C/svg%3E");color:var(--ink);min-height:100dvh;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}button,a{transition:background-color .15s,color .15s}
+.top{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;position:sticky;top:0;z-index:10;background:rgba(244,244,242,.8);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid rgba(0,0,0,.08)}
+.logo{font:900 18px/1 var(--display);letter-spacing:-.055em}
+.logo::after{content:'\u00AE';font:12px var(--mono);vertical-align:top;margin-left:3px}
+.lang{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.lang a{padding:8px 12px;font:12px var(--mono);color:var(--muted)}
+.lang a.on{background:rgba(227,230,222,.6);color:var(--ink)}
+.wrap{max-width:520px;margin:0 auto;padding:40px 20px 60px}
+.head h1{font:800 clamp(32px,7vw,44px)/1.12 var(--display);letter-spacing:-.055em;margin:0}
+:lang(ko) .head h1,:lang(ko) .phone-screen h3{font-family:'Pretendard',var(--display);font-weight:800;letter-spacing:-.04em}
+.head h1 em{font-style:normal;color:var(--green)}
+.head p{margin:16px 0 0;color:var(--muted);font-size:14px;line-height:1.7}
+.section{margin-top:32px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border-bottom:1px solid var(--line);padding-bottom:24px}
+.stat{border-right:1px solid var(--line);padding:0 20px}
+.stat:first-child{padding-left:0}
+.stat:last-child{border-right:0}
+.stat span{display:block;font:12px/1.6 var(--mono);color:var(--muted)}
+.stat strong{display:block;font:900 clamp(36px,8vw,52px)/1.1 var(--display);letter-spacing:-.06em;margin-top:12px;font-variant-numeric:lining-nums tabular-nums}
+.stat strong i{font-style:normal;font:500 16px var(--mono)}
+.stat:last-child strong{color:var(--green)}
+.stat small{display:block;font:12px/1.6 var(--mono);color:var(--green);margin-top:10px}
+.panel{margin-top:28px}
+.panel-head{display:flex;align-items:center;justify-content:space-between;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:20px}
+.panel-head h2{font-size:16px;font-weight:700;letter-spacing:-.03em;margin:0}
+.funnel{display:grid;gap:18px}
+.funnel-row{display:grid;grid-template-columns:1fr auto;gap:10px;font-size:14px}
+.funnel-row span{color:var(--muted)}
+.funnel-row b{font:500 14px var(--mono)}
+.track{grid-column:1/-1;height:4px;background:#dfe2d9}
+.track i{display:block;height:100%;width:var(--w);background:var(--green)}
+.step{display:flex;align-items:center;gap:14px;padding:14px 0;border-top:1px solid var(--line);font-size:14px}
+.step:first-of-type{border-top:0}
+.num{width:26px;height:26px;display:flex;align-items:center;justify-content:center;background:rgba(229,234,220,.6);color:var(--green);font:700 12px var(--mono);flex-shrink:0;border-radius:8px}
+.phone{width:280px;margin:0 auto;border:1px solid #a7ad9e;border-radius:24px;overflow:hidden;background:var(--bg)}
+.phone-screen{padding:24px 18px;color:var(--ink)}
+.phone-screen .logo{display:block;font:12px var(--mono);letter-spacing:.05em;margin-bottom:0}
+.phone-screen .logo::after{display:none}
+.phone-screen h3{font:900 26px/1.12 var(--display);letter-spacing:-.05em;margin:36px 0 10px}
+.phone-screen p{font-size:12px;line-height:1.6;color:var(--muted)}
+.phone-eye{height:150px;margin:20px -18px;background:#ddd9cf}
+.phone-cta{display:grid;place-items:center;height:44px;font-size:13px;font-weight:600;background:var(--ink);color:white;margin-top:16px;border-radius:10px}
+.hint{background:rgba(232,237,223,.5);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#2d4c1a;border-left:2px solid var(--green);padding:14px 16px;font-size:13px;line-height:1.7;margin-top:24px;border-radius:0 12px 12px 0}
+.places{margin-top:24px}
+.place{display:flex;align-items:center;gap:16px;padding:18px 0;border-top:1px solid var(--line)}
+.place i{width:36px;height:36px;display:grid;place-items:center;background:rgba(229,234,220,.5);color:var(--green);font-style:normal;flex-shrink:0;border-radius:10px}
+.place span{font-size:13px}
+.benefits{margin-top:28px;display:grid;gap:12px}
+.benefit{display:flex;align-items:flex-start;gap:14px;padding:16px;background:rgba(255,255,255,.45);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.4);border-radius:14px;font-size:14px;line-height:1.7;color:var(--muted)}
+.benefit .b-num{width:28px;height:28px;display:flex;align-items:center;justify-content:center;background:var(--green);color:white;font:700 13px var(--mono);border-radius:8px;flex-shrink:0;margin-top:2px}
+.cta-group{margin-top:32px;display:grid;gap:10px}
+.primary{display:block;min-height:46px;line-height:46px;background:var(--ink);border:1px solid var(--ink);color:white;font-size:14px;font-weight:600;text-align:center;cursor:pointer;border-radius:12px}
+.primary:hover{background:var(--green);border-color:var(--green)}
+.ghost{display:block;min-height:44px;line-height:44px;background:rgba(255,255,255,.55);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.45);color:var(--ink);font-size:13px;font-weight:600;text-align:center;cursor:pointer;border-radius:12px}
+.ghost:hover{background:rgba(255,255,255,.75)}
+.lead{margin-top:36px;padding:24px 20px;background:rgba(255,255,255,.5);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.45);border-radius:16px}
+.lead h3{font:700 16px/1.3 var(--display);letter-spacing:-.03em;margin:0 0 6px}
+.lead p{font-size:13px;color:var(--muted);line-height:1.6;margin:0 0 18px}
+.lead input{display:block;width:100%;height:44px;padding:0 14px;border:1px solid var(--line);background:rgba(255,255,255,.6);font:14px var(--ui);color:var(--ink);margin-bottom:10px;outline:none;border-radius:10px}
+.lead input:focus{border-color:var(--green)}
+.lead input::placeholder{color:#a0a399}
+.lead button{display:block;width:100%;height:44px;background:var(--green);border:0;color:white;font:600 14px var(--ui);cursor:pointer;border-radius:10px}
+.lead button:hover{background:#2a5900}
+.lead-ok{display:none;padding:16px;background:rgba(229,234,220,.6);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);color:#2d4c1a;font:500 14px/1.5 var(--ui);text-align:center;border-radius:10px}
+.lead-ok.show{display:block}
+.lead form.hide{display:none}
+.foot{text-align:center;margin-top:28px;font:12px/1.6 var(--mono);color:var(--muted)}
+@media(max-width:420px){.stats{grid-template-columns:1fr;gap:16px;border-bottom:0;padding-bottom:0}.stat{border-right:0;border-bottom:1px solid var(--line);padding:0 0 16px}.stat:last-child{border-bottom:0}.phone{width:100%;max-width:280px}}"""
+
+        # -- page body --
+        if page == "consumer":
+            body = (
+f'<div class="head"><h1>{t["title"].replace(chr(10),"<br>")}</h1>'
+f'<p>{t["sub"]}</p></div>'
+f'<div class="section"><div class="phone"><div class="phone-screen">'
+f'<span class="logo">LASH PRO</span>'
+f'<h3>{t["phone_title"]}</h3><p>{t["phone_sub"]}</p>'
+f'<div class="phone-eye"></div>'
+f'<div class="phone-cta">{t["phone_cta"]}</div>'
+f'</div></div></div>'
+f'<div class="panel"><div class="panel-head"><h2>{t["how"]}</h2></div>'
+f'<div class="step"><span class="num">1</span>{t["s1"]}</div>'
+f'<div class="step"><span class="num">2</span>{t["s2"]}</div>'
+f'<div class="step"><span class="num">3</span>{t["s3"]}</div></div>'
+f'<div class="cta-group">'
+f'<a class="primary" href="{cta_url}" target="_blank" rel="noopener" onclick="track(\'{cta_action}\')">{t["cta"]}</a>'
+f'<a class="ghost" href="{APP_URL}" onclick="track(\'try\')">{t["cta2"]}</a></div>'
+f'<p class="foot">{t["foot"]}</p>')
+        else:
+            body = (
+f'<div class="head"><h1>{t["title"].replace(chr(10),"<br>")}</h1></div>'
+f'<div class="benefits">'
+f'<div class="benefit"><span class="b-num">1</span><span>{t["b1"]}</span></div>'
+f'<div class="benefit"><span class="b-num">2</span><span>{t["b2"]}</span></div></div>'
+f'<div class="cta-group">'
+f'<a class="primary" href="/demo?lang={lang}" onclick="track(\'try\')">{t["cta"]}</a>'
+f'<a class="ghost" href="{cta_url}" target="_blank" rel="noopener" onclick="track(\'{cta_action}\')">{t["cta2"]}</a></div>'
+f'<div class="lead" id="leadBox"><h3>{t["lead_h"]}</h3><p>{t["lead_p"]}</p>'
+f'<form id="leadForm" onsubmit="return submitLead(event)"><input type="tel" name="phone" placeholder="{t["lead_phone"]}" required>'
+f'<input type="email" name="email" placeholder="{t["lead_email"]}" required>'
+f'<button type="submit">{t["lead_btn"]}</button></form>'
+f'<div class="lead-ok" id="leadOk">{t["lead_ok"]}</div></div>'
+f'<p class="foot">{t["foot"]}</p>')
+
+        html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lash Pro{"" if page == "consumer" else " for Studios"}</title>
+<style>{css}</style></head><body>
+<nav class="top"><a href="/business?lang={lang}" class="logo">LASH PRO</a>
+<div class="lang"><a href="/{slug}?lang=ko&from={frm}" class="{ko_on}">KO</a><a href="/{slug}?lang=en&from={frm}" class="{en_on}">EN</a></div></nav>
+<div class="wrap">{body}</div>
+<script>
+var _p="{page}",_f="{frm}",_l="{lang}";
+function _sid(){{var s=sessionStorage.getItem("wl_sid");if(!s){{s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem("wl_sid",s)}};return s}}
+function ev(name,data){{fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{event:name,page:_p,from:_f,lang:_l,sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}}).catch(function(){{}})}}
+ev("waitlist_view");
+function track(action){{ev("waitlist_cta",{{action:action}})}}
+function submitLead(e){{e.preventDefault();var f=e.target;var phone=f.phone.value.trim();var email=f.email.value.trim();if(!phone||!email)return false;ev("waitlist_lead",{{phone:phone,email:email}});f.classList.add("hide");document.getElementById("leadOk").classList.add("show");return false}}
+</script></body></html>"""
+        return self._send_html(html)
+
+    _biz_html_cache = None
+
+    @classmethod
+    def _load_biz_html(cls):
+        """Load & cache the Figma Make export HTML with blur gate injected."""
+        if cls._biz_html_cache is not None:
+            return cls._biz_html_cache
+
+        import pathlib
+        code_dir = pathlib.Path(__file__).resolve().parent.parent.parent / "business-app"
+        if not code_dir.is_dir():
+            code_dir = pathlib.Path(__file__).resolve().parent / "business-app"
+        index_path = code_dir / "index.html"
+        modern_path = code_dir / "modern.css"
+        canada_path = code_dir / "canada.js"
+
+        base_html = index_path.read_text("utf-8")
+        modern_css = modern_path.read_text("utf-8")
+        canada_js = canada_path.read_text("utf-8")
+
+        # -- Inject modern.css inline right before </head> so it overrides the base styles
+        modern_block = f"\n<style id=\"modern\">\n{modern_css}\n</style>\n"
+
+        # -- Gate CSS (matches modern.css design tokens: square corners, Geist, green)
+        gate_css = """
+<style id="gate-styles">
+.scroll-gate{position:fixed;inset:0;background:rgba(244,244,242,.85);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:40;display:flex;align-items:center;justify-content:center;padding:20px;opacity:0;pointer-events:none;transition:opacity .35s}
+.scroll-gate.show{opacity:1;pointer-events:auto}
+.gate{max-width:440px;width:100%;padding:36px 32px;background:var(--paper,#fff);border:1px solid var(--ink,#0d0e0f);text-align:center}
+.gate h3{font:900 24px/1.2 var(--display,'Inter Tight',sans-serif);letter-spacing:-.05em;margin:0 0 10px}
+.gate>p{font-size:14px;color:var(--muted,#60645d);line-height:1.7;white-space:pre-line;margin:0 0 24px}
+.gate input{display:block;width:100%;height:48px;padding:0 16px;border:1px solid var(--line,#d1d4cc);background:var(--bg,#f4f4f2);font:14px var(--ui,'Geist',sans-serif);color:var(--ink);margin-bottom:10px;outline:none}
+.gate input:focus{border-color:var(--green,#356f00)}
+.gate .gbtn{display:block;width:100%;height:50px;background:var(--ink,#0d0e0f);border:0;color:white;font:600 14px var(--ui);cursor:pointer}
+.gate .gbtn:hover{background:var(--green,#356f00)}
+.gate-insta{display:flex;align-items:center;justify-content:center;width:100%;height:46px;background:var(--paper);border:1px solid var(--line);color:var(--ink);font:500 13px var(--ui);text-decoration:none;margin-top:24px}
+.gate-insta:hover{background:#e9eddf}
+.gate-ok{display:none;padding:16px;background:#e6eddc;color:var(--green);font:500 14px var(--ui);margin-top:12px}
+.gate-ok.show{display:block}.gate form.hide{display:none}
+/* exit modal */
+.modal-bg{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:100;align-items:center;justify-content:center;padding:20px}
+.modal-bg.show{display:flex}
+.modal{background:var(--paper);padding:36px 28px;max-width:400px;width:100%;text-align:center;position:relative}
+.modal h3{font:900 20px/1.2 var(--display);letter-spacing:-.04em;margin:0 0 10px}
+.modal>p{font-size:14px;color:var(--muted);line-height:1.6;margin:0 0 20px}
+.modal input{display:block;width:100%;height:46px;padding:0 16px;border:1px solid var(--line);background:var(--bg);font:14px var(--ui);color:var(--ink);margin-bottom:10px;outline:none}
+.modal input:focus{border-color:var(--green)}
+.modal .mbtn{display:block;width:100%;height:46px;background:var(--ink);border:0;color:white;font:600 14px var(--ui);cursor:pointer}
+.modal .minsta{display:block;width:100%;height:46px;line-height:46px;background:var(--paper);border:1px solid var(--line);color:var(--ink);font:500 13px var(--ui);text-align:center;text-decoration:none;margin-top:8px}
+.modal .mclose{position:absolute;top:12px;right:12px;background:transparent;border:0;font-size:18px;color:var(--muted);cursor:pointer;width:32px;height:32px;min-height:0}
+.modal .mok{display:none;padding:14px;background:#e6eddc;color:var(--green);font:500 14px var(--ui);margin-top:8px}
+.modal .mok.show{display:block}.modal form.hide{display:none}
+</style>
+"""
+
+        # -- Gate + exit modal HTML (injected before </body>)
+        # Uses __LANG__ placeholder, replaced per-request
+        gate_html = """
+<!-- Scroll gate -->
+<div class="scroll-gate" id="scrollGate">
+<div class="gate" id="gateBox">
+<h3 id="gateH"></h3>
+<p id="gateP"></p>
+<form id="gateForm">
+<input type="tel" name="phone" id="gatePhone" required>
+<input type="email" name="email" id="gateEmail" required>
+<button type="submit" class="gbtn" id="gateBtn"></button>
+</form>
+<a class="gate-insta" id="gateInsta" href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener"></a>
+<div class="gate-ok" id="gateOk"></div>
+</div>
+</div>
+
+<!-- Exit intent modal -->
+<div class="modal-bg" id="exitModal">
+<div class="modal">
+<button class="mclose" id="exitClose">&times;</button>
+<h3 id="exitH"></h3>
+<p id="exitSub"></p>
+<form id="exitForm">
+<input type="email" name="email" id="exitEmail" required>
+<button type="submit" class="mbtn" id="exitBtn"></button>
+</form>
+<a class="minsta" id="exitInsta" href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener"></a>
+<div class="mok" id="exitOk"></div>
+</div>
+</div>
+
+<script>
+(function(){
+var gateText={
+  ko:{h:'최초 고객은 무료로 시작해요',p:'지금 이메일만 남기면, 출시와 동시에\\n무료로 사용할 수 있어요.',phone:'가게 전화번호',email:'이메일',btn:'최초 고객으로 시작하기',ok:'등록 완료! 출시되면 가장 먼저 연락드릴게요.',insta:'인스타 팔로우로 소식 받기',exitH:'출시되면 가장 먼저 알려드릴게요',exitSub:'이메일을 남기거나, 인스타를 팔로우하세요.',exitEmail:'이메일',exitBtn:'알림 받기',exitInsta:'인스타 팔로우하기',exitOk:'등록 완료!'},
+  en:{h:'First customers get it free',p:'Leave your email and get free access\\nas soon as we launch.',phone:'Studio phone number',email:'Email',btn:'Join as a founding customer',ok:"You're in! We'll reach out first when we launch.",insta:'Follow on Instagram for updates',exitH:"We'll let you know first",exitSub:'Leave your email or follow us on Instagram.',exitEmail:'Email',exitBtn:'Notify me',exitInsta:'Follow on Instagram',exitOk:"You're in!"}
+};
+function getLang(){return document.documentElement.lang==='en'?'en':'ko'}
+function paintGate(){
+  var t=gateText[getLang()];
+  document.getElementById('gateH').textContent=t.h;
+  document.getElementById('gateP').textContent=t.p.replace(/\\\\n/g,'\\n');
+  document.getElementById('gatePhone').placeholder=t.phone;
+  document.getElementById('gateEmail').placeholder=t.email;
+  document.getElementById('gateBtn').textContent=t.btn;
+  document.getElementById('gateOk').textContent=t.ok;
+  document.getElementById('gateInsta').textContent=t.insta;
+  document.getElementById('exitH').textContent=t.exitH;
+  document.getElementById('exitSub').textContent=t.exitSub;
+  document.getElementById('exitEmail').placeholder=t.exitEmail;
+  document.getElementById('exitBtn').textContent=t.exitBtn;
+  document.getElementById('exitInsta').textContent=t.exitInsta;
+  document.getElementById('exitOk').textContent=t.exitOk;
+}
+// tracking
+function _sid(){var s=sessionStorage.getItem('b_sid');if(!s){s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem('b_sid',s)};return s}
+function ev(name,data){fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'business',lang:getLang(),sid:_sid(),ts:new Date().toISOString()},data||{}))}).catch(function(){})}
+ev('business_view');
+// scroll gate
+var gateEl=document.getElementById('scrollGate');
+var gateShown=false;
+window.addEventListener('scroll',function(){
+  if(!gateShown&&window.scrollY>window.innerHeight*0.5){
+    gateShown=true;gateEl.classList.add('show');ev('business_scroll_dashboard');
+  }
+},{ passive:true });
+// also show gate on any tab click after a delay
+document.addEventListener('click',function(e){
+  var v=e.target.closest('[data-view]');
+  if(v){setTimeout(function(){paintGate()},50);
+    if(!gateShown){setTimeout(function(){gateShown=true;gateEl.classList.add('show')},800)}
+  }
+  var l=e.target.closest('[data-lang]');
+  if(l)setTimeout(paintGate,50);
+});
+// gate form
+document.getElementById('gateForm').addEventListener('submit',function(e){
+  e.preventDefault();var ph=this.phone.value.trim(),em=this.email.value.trim();
+  if(!ph||!em)return;ev('business_lead',{phone:ph,email:em});
+  this.classList.add('hide');document.getElementById('gateOk').classList.add('show');
+});
+document.getElementById('gateInsta').addEventListener('click',function(){ev('business_lead',{method:'insta'})});
+// exit intent
+var _exitShown=false;
+function showExit(){if(_exitShown||sessionStorage.getItem('b_exit'))return;_exitShown=true;sessionStorage.setItem('b_exit','1');document.getElementById('exitModal').classList.add('show');ev('business_exit_show')}
+document.getElementById('exitClose').addEventListener('click',function(){document.getElementById('exitModal').classList.remove('show')});
+document.getElementById('exitForm').addEventListener('submit',function(e){
+  e.preventDefault();var em=this.email.value.trim();if(!em)return;
+  ev('business_exit_lead',{email:em,method:'email'});this.classList.add('hide');document.getElementById('exitOk').classList.add('show');
+});
+document.getElementById('exitInsta').addEventListener('click',function(){ev('business_exit_lead',{method:'insta'})});
+document.addEventListener('mouseout',function(e){if(!e.relatedTarget&&e.clientY<5)showExit()});
+document.addEventListener('visibilitychange',function(){if(document.hidden)showExit()});
+paintGate();
+// re-paint gate when lang changes (observe html lang attribute)
+new MutationObserver(paintGate).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
+})();
+</script>
+"""
+
+        # Assemble: inject modern.css + gate CSS before </head>, gate HTML before </body>
+        html = base_html.replace("</head>", modern_block + gate_css + "</head>")
+        html = html.replace("</body>", gate_html + "</body>")
+
+        # Inline canada.js instead of external reference
+        html = html.replace('<script defer src="canada.js"></script>',
+                           f"<script defer>\n{canada_js}\n</script>")
+        # Remove external modern.css link (already inlined above)
+        html = html.replace('<link rel="stylesheet" href="modern.css">', '')
+
+        cls._biz_html_cache = html
+        return html
+
+    def _business(self):
+        """Serve the Figma Make dashboard with scroll-based blur gate for lead capture.
+        Add ?dev=1 to bypass gate for development."""
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        lang = qs.get("lang", ["ko"])[0]
+        dev = qs.get("dev", ["0"])[0] == "1"
+        if lang not in ("ko", "en"):
+            lang = "ko"
+
+        html = self._load_biz_html()
+        if dev:
+            # Strip gate + exit modal + gate JS for dev access
+            gate_start = html.find('<!-- Scroll gate -->')
+            if gate_start > 0:
+                html = html[:gate_start] + '</body></html>'
+        if lang == "en":
+            html = html.replace('lang="ko"', 'lang="en"', 1)
+            html = html.replace("let lang='ko'", "let lang='en'", 1)
+        return self._send_html(html)
+
+    def _main(self):
+        """B2B landing + dashboard one-scroll page for ad funnels (/main?lang=ko&v=a)."""
+        import re
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        lang = qs.get("lang", ["ko"])[0]
+        variant = qs.get("v", ["a"])[0]
+        if lang not in ("ko", "en"):
+            lang = "ko"
+        if variant not in ("a", "b"):
+            variant = "a"
+
+        # --- i18n ---
+        T = {
+          "ko": {
+            "title": "속눈썹 AR 체험으로 예약을 늘리세요",
+            "hero_h": "고객이 직접 체험하고<br>바로 예약하는 시대",
+            "hero_sub": "속눈썹 AR 체험 링크 하나로, 상담 시간은 줄이고 예약은 늘리세요.",
+            "b1": "상담 시간 50% 감소",
+            "b1_d": "고객이 미리 체험하고 오니까 상담이 절반으로 줄어요.",
+            "b2": "예약 전 이탈 50% 감소",
+            "b2_d": "직접 입혀보고 결정하니까 이탈이 반으로 줍니다.",
+            "b3": "시술 후 불만 제로",
+            "b3_d": "\u201c생각한 거랑 다르다\u201d \u2014 이제 없습니다.",
+            "how_h": "이렇게 사용해요",
+            "s1": "디자인 등록",
+            "s1_d": "시술 사진을 올리면 AI가 AR 디자인으로 변환합니다.",
+            "s2": "링크 공유",
+            "s2_d": "인스타, 카카오, 예약 페이지에 체험 링크를 붙이세요.",
+            "s3": "고객 체험 → 예약",
+            "s3_d": "고객이 카메라로 미리 입혀보고, 맘에 들면 바로 예약.",
+            "video_h": "고객 체험 영상",
+            "video_soon": "영상 준비 중",
+            "pricing_h": "요금",
+            "pricing_plan": "PRO PLAN",
+            "pricing_price": "무료",
+            "pricing_period": "30일간 \u00b7 초기 고객 혜택",
+            "pf1": "속눈썹 디자인 무제한 등록",
+            "pf2": "고객 라이브 AR 체험",
+            "pf3": "예약 전환 대시보드",
+            "pf4": "고객 반응 리드 수집",
+            "pf4_d": "클릭·체험률이 높은 디자인을 알려드려요.",
+            "pf5": "인스타\u00b7예약 페이지 연동",
+            "pf5_d": "페이지 이탈 없이 즉시 예약할 수 있도록 지원해요.",
+            "pricing_cta": "무료로 시작하기",
+            "dash_h": "대시보드 미리보기",
+            "dash_sub": "실제 운영 화면을 스크롤해서 확인해 보세요",
+            "float_cta": "무료로 시작하기",
+            "app_preview": "고객이 보는 화면",
+            "owner_feats": "사장님이 설정하는 것",
+            "hero_h_b": "상담 시간 · 이탈률<br>둘 다 50% 감소",
+            "hero_sub_b": "고객이 내 디자인을 라이브로 체험하고 예약해요.",
+            "hero_cta_b": "30일 무료 체험",
+          },
+          "en": {
+            "title": "Boost bookings with AR lash try-on",
+            "hero_h": "Customers try first,<br>then book instantly",
+            "hero_sub": "One AR try-on link \u2014 cut consultation time and boost bookings.",
+            "b1": "Consultation time cut 50%",
+            "b1_d": "Customers arrive prepared \u2014 consultations drop by half.",
+            "b2": "Pre-booking drop-off down 50%",
+            "b2_d": "They try it on, decide, and book \u2014 half the hesitation gone.",
+            "b3": "Zero post-service complaints",
+            "b3_d": "\u201cNot what I expected\u201d \u2014 gone for good.",
+            "how_h": "How it works",
+            "s1": "Upload designs",
+            "s1_d": "Upload a service photo \u2014 AI converts it into an AR design.",
+            "s2": "Share the link",
+            "s2_d": "Add the try-on link to Instagram, KakaoTalk, or your booking page.",
+            "s3": "Customers try \u2192 book",
+            "s3_d": "They preview lashes on camera and book their favorite instantly.",
+            "video_h": "Customer experience",
+            "video_soon": "Video coming soon",
+            "pricing_h": "Pricing",
+            "pricing_plan": "PRO PLAN",
+            "pricing_price": "Free",
+            "pricing_period": "for 30 days \u00b7 Early customer offer",
+            "pf1": "Unlimited lash design uploads",
+            "pf2": "Customer live AR try-on",
+            "pf3": "Booking conversion dashboard",
+            "pf4": "Customer lead collection",
+            "pf4_d": "See which designs get the most clicks and try-ons.",
+            "pf5": "Instagram & booking page integration",
+            "pf5_d": "Customers book instantly without leaving the page.",
+            "pricing_cta": "Start for free",
+            "dash_h": "Dashboard preview",
+            "dash_sub": "Scroll through the actual management interface",
+            "float_cta": "Start for free",
+            "app_preview": "What customers see",
+            "owner_feats": "What you set up",
+            "hero_h_b": "Consultation &amp; drop-off<br>both down 50%",
+            "hero_sub_b": "Customers try your designs live and book.",
+            "hero_cta_b": "Free for 30 days",
+          },
+        }[lang]
+
+        # --- Extract parts from business dashboard HTML ---
+        biz = self._load_biz_html()
+
+        # All <style> blocks (original + modern.css + gate CSS)
+        biz_styles = '\n'.join(re.findall(r'<style[^>]*>.*?</style>', biz, re.DOTALL))
+
+        # Dashboard body: from <div class="app"> to just before <!-- Scroll gate -->
+        dash_body = biz[biz.index('<div class="app">'):biz.index('<!-- Scroll gate -->')]
+        if lang == "en":
+            dash_body = dash_body.replace("let lang='ko'", "let lang='en'", 1)
+
+        # Gate + exit modal + gate JS
+        gate = biz[biz.index('<!-- Scroll gate -->'):biz.index('</body>')]
+        gate = gate.replace("page:'business'", "page:'main',variant:'" + variant + "'")
+        gate = gate.replace("ev('business_view');", "")
+        # Gate trigger: show after scrolling 1 viewport into dashboard section
+        gate = gate.replace(
+            "window.scrollY>window.innerHeight*0.5",
+            "(function(){var d=document.getElementById('dashSection');"
+            "return d&&window.scrollY>d.offsetTop+window.innerHeight})()"
+        )
+        # Allow gate to be dismissed and re-triggered on further scroll
+        gate = gate.replace(
+            "gateShown=true;gateEl.classList.add('show')",
+            "gateEl.classList.add('show')"
+        )
+        # Remove tab-click auto-gate (let users explore dashboard freely)
+        gate = gate.replace(
+            "if(!gateShown){setTimeout(function(){gateShown=true;gateEl.classList.add('show')},800)}",
+            ""
+        )
+        gate = gate.replace("business_scroll_dashboard", "main_scroll_gate")
+        gate = gate.replace("business_lead", "main_lead")
+        gate = gate.replace("business_exit_show", "main_exit_show")
+        gate = gate.replace("business_exit_lead", "main_exit_lead")
+        gate = gate.replace("'b_sid'", "'m_sid'")
+        gate = gate.replace("'b_exit'", "'m_exit'")
+        # Add close button to gate
+        gate = gate.replace(
+            '<div class="gate" id="gateBox">',
+            '<div class="gate" id="gateBox"><button class="gate-close" id="gateClose">&times;</button>'
+        )
+        # Remove phone input from gate (email only)
+        gate = gate.replace(
+            '<input type="tel" name="phone" id="gatePhone" required>\n', ''
+        )
+        # Fix gate form submit: email only (no phone check)
+        gate = gate.replace(
+            "var ph=this.phone.value.trim(),em=this.email.value.trim();\n"
+            "  if(!ph||!em)return;ev('main_lead',{phone:ph,email:em});",
+            "var em=this.email.value.trim();\n"
+            "  if(!em)return;ev('main_lead',{email:em});"
+        )
+        # Remove gatePhone reference from paintGate (element was removed)
+        gate = gate.replace(
+            "document.getElementById('gatePhone').placeholder=t.phone;\n", ""
+        )
+        # Update gate text
+        gate = gate.replace(
+            "email:'이메일'",
+            "email:'이메일 입력하기'"
+        )
+        gate = gate.replace(
+            "btn:'최초 고객으로 시작하기'",
+            "btn:'출시시 안내 드려요'"
+        )
+        gate = gate.replace(
+            "insta:'인스타 팔로우로 소식 받기'",
+            "insta:'인스타그램 팔로우하기'"
+        )
+        gate = gate.replace(
+            "exitInsta:'인스타 팔로우하기'",
+            "exitInsta:'인스타그램 팔로우하기'"
+        )
+        # Force spacing on insta buttons
+        gate = gate.replace(
+            '<a class="gate-insta"',
+            '<a class="gate-insta" style="margin-top:24px"'
+        )
+
+        # --- Landing CSS (plain string — no f-string escaping needed) ---
+        landing_css = """<style id="landing">
+.landing-nav{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;position:sticky;top:0;z-index:50;background:rgba(244,244,242,.85);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid rgba(0,0,0,.08)}
+.landing-nav .ln-logo{font:900 20px/1 var(--display,'Geist',sans-serif);letter-spacing:-.055em;color:var(--ink,#0d0e0f);text-decoration:none}
+.landing-nav .ln-logo::after{content:'\\00AE';font:12px var(--mono,'Geist Mono',monospace);vertical-align:top;margin-left:3px}
+.ln-lang{display:flex;gap:4px}
+.ln-lang button{border:1px solid var(--line,#d1d4cc);background:transparent;min-height:34px;padding:0 12px;font:12px var(--mono);color:var(--muted,#60645d);cursor:pointer}
+.ln-lang button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.ln-wrap{max-width:720px;margin:0 auto;padding:0 20px}
+.ln-hero{padding:48px 0 36px;text-align:center}
+.ln-hero h1{font:900 clamp(32px,7vw,52px)/1.12 var(--display);letter-spacing:-.05em;margin:0}
+:lang(ko) .ln-hero h1{font-family:'Pretendard',var(--display);font-weight:800;letter-spacing:-.04em}
+.ln-hero p{margin:16px auto 0;max-width:480px;font:15px/1.75 var(--ui);color:var(--muted)}
+.ln-hero-cta{display:inline-block;margin-top:28px;height:52px;line-height:52px;padding:0 36px;background:var(--ink);color:#fff;font:600 15px var(--ui);border:0;cursor:pointer;text-decoration:none}
+.ln-hero-cta:hover{background:var(--green)}
+.ln-benefits{padding:36px 0;border-top:1px solid var(--line)}
+.ln-bgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}
+.ln-bcard{padding:28px 24px;background:var(--paper,#fff);border:1px solid var(--line)}
+.ln-bcard h3{font:700 16px/1.3 var(--display);letter-spacing:-.03em;margin:0 0 8px}
+:lang(ko) .ln-bcard h3{font-family:'Pretendard',var(--display)}
+.ln-bcard p{font:13px/1.7 var(--ui);color:var(--muted);margin:0}
+.ln-how{padding:36px 0;border-top:1px solid var(--line)}
+.ln-sh{font:900 clamp(22px,4vw,30px)/1.2 var(--display);letter-spacing:-.04em;margin:0 0 20px}
+:lang(ko) .ln-sh{font-family:'Pretendard',var(--display);font-weight:800}
+.ln-steps{display:grid;gap:10px}
+.ln-step{display:flex;gap:12px;padding:14px;background:var(--paper);border:1px solid var(--line)}
+.ln-sn{font:700 16px var(--mono);color:var(--green,#356f00);flex-shrink:0;width:28px}
+.ln-step h4{font:600 13px/1.4 var(--ui);margin:0 0 2px}
+:lang(ko) .ln-step h4{font-family:'Pretendard',var(--ui)}
+.ln-step p{font:12px/1.6 var(--ui);color:var(--muted);margin:0}
+.ln-how-duo{display:grid;grid-template-columns:auto 1fr;gap:36px;align-items:center}
+.ln-how-duo .ln-steps{margin:0}
+.ln-how-phone{text-align:center}
+.ln-how-phone p{font:11px var(--mono);color:var(--muted);margin:0 0 10px;text-transform:uppercase;letter-spacing:.06em}
+@media(max-width:680px){.ln-how-duo{grid-template-columns:1fr;justify-items:center}}
+.ln-pricing{padding:36px 0;border-top:1px solid var(--line);max-width:480px;margin:0 auto}
+.ln-feats-h{font:600 15px/1.4 var(--ui);color:var(--ink);margin:0 0 16px}
+:lang(ko) .ln-feats-h{font-family:'Pretendard',var(--ui)}
+.ln-pfeats{list-style:none;padding:0;margin:0 0 20px;text-align:left}
+.ln-pfeats li{padding:8px 0;border-bottom:1px solid var(--line);font:14px/1.6 var(--ui);color:var(--ink)}
+.ln-pfeats li::before{content:'\\2713  ';color:var(--green);font-weight:700}
+.ln-pcta{display:block;width:100%;height:52px;background:var(--ink);border:0;color:#fff;font:600 15px var(--ui);cursor:pointer}
+.ln-pcta:hover{background:var(--green)}
+.ln-duo{display:grid;grid-template-columns:auto 1fr;gap:40px;align-items:center;padding:36px 0;border-top:1px solid var(--line)}
+.ln-duo-phone{text-align:center}
+.ln-duo-phone p{font:12px var(--mono);color:var(--muted);margin:0 0 12px;text-transform:uppercase;letter-spacing:.06em}
+.ln-phone{width:240px;height:460px;background:#1a1a1a;border-radius:36px;overflow:hidden;box-shadow:0 2px 0 #333,0 4px 0 #222,0 20px 50px rgba(0,0,0,.25),0 2px 6px rgba(0,0,0,.1);padding:8px}
+.ln-phone iframe{width:100%;height:100%;border:0;border-radius:28px;background:#fff}
+.ln-duo-feats h3{font:600 15px/1.4 var(--ui);color:var(--ink);margin:0 0 16px}
+:lang(ko) .ln-duo-feats h3{font-family:'Pretendard',var(--ui)}
+@media(max-width:680px){.ln-duo{grid-template-columns:1fr;justify-items:center;gap:24px}.ln-duo-feats{text-align:center;width:100%}}
+.ln-trans{padding:40px 0 24px;text-align:center;border-top:1px solid var(--line)}
+.ln-trans p{font:13px var(--mono);color:var(--muted);margin:0}
+.ln-arr{font-size:24px;color:var(--muted);display:block;margin-top:16px}
+.gate-close{position:absolute;top:10px;right:10px;background:transparent;border:0;font-size:18px;color:var(--muted);cursor:pointer;width:32px;height:32px;min-height:0;z-index:2}
+.gate-insta{display:flex!important;align-items:center!important;justify-content:center!important;height:46px!important;line-height:normal!important}
+.scroll-gate .gate{position:relative}
+.dashboard-embed{position:relative;padding-top:40px;border-top:1px solid var(--line)}
+.dashboard-embed .app{min-height:auto;height:auto}
+.dashboard-embed .side{position:static;height:auto}
+.float-bar{position:fixed;bottom:0;left:0;right:0;z-index:30;background:rgba(13,14,15,.95);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);padding:12px 20px;display:flex;align-items:center;justify-content:center;transform:translateY(100%);transition:transform .3s ease}
+.float-bar.show{transform:translateY(0)}
+.float-bar button{height:44px;padding:0 32px;background:var(--green);border:0;color:#fff;font:600 14px var(--ui);cursor:pointer}
+.float-bar button:hover{background:#2a5900}
+@keyframes ln-up{from{opacity:0;transform:translateY(8px);filter:blur(2px)}to{opacity:1;transform:none;filter:none}}
+.ln-reveal{opacity:0}
+.ln-reveal.ln-visible{animation:ln-up .5s ease both}
+.ln-stagger.ln-visible>:nth-child(1){animation-delay:0s}
+.ln-stagger.ln-visible>:nth-child(2){animation-delay:.06s}
+.ln-stagger.ln-visible>:nth-child(3){animation-delay:.12s}
+.ln-stagger.ln-visible>:nth-child(4){animation-delay:.18s}
+.ln-stagger.ln-visible>:nth-child(5){animation-delay:.24s}
+.ln-stagger.ln-visible>*{opacity:0;animation:ln-up .5s ease both}
+@media(prefers-reduced-motion:reduce){.ln-reveal,.ln-stagger>*{animation:none!important;opacity:1!important}}
+@media(max-width:680px){.ln-bgrid{grid-template-columns:1fr}.ln-hero{padding:36px 0 28px}}
+</style>"""
+
+        # --- Tracking JS (plain string with placeholder replacement) ---
+        tracking_js = """<script>
+(function(){
+var variant='__V__',lang='__L__';
+function _sid(){var s=sessionStorage.getItem('m_sid');if(!s){s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem('m_sid',s)};return s}
+function ev(name,data){fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({event:name,page:'main',lang:lang,variant:variant,sid:_sid(),ts:new Date().toISOString()},data||{}))}).catch(function(){})}
+ev('main_view');
+// scroll-reveal (portfolio stagger-in pattern)
+if(!window.matchMedia('(prefers-reduced-motion:reduce)').matches){
+  var rio=new IntersectionObserver(function(entries){entries.forEach(function(e){if(e.isIntersecting){e.target.classList.add('ln-visible');rio.unobserve(e.target)}})},{threshold:0.15});
+  document.querySelectorAll('.ln-reveal,.ln-stagger').forEach(function(el){rio.observe(el)});
+}else{document.querySelectorAll('.ln-reveal,.ln-stagger').forEach(function(el){el.classList.add('ln-visible')})}
+var tracked={};
+function trackOnce(id,evName){if(tracked[id])return;var el=document.getElementById(id);if(el&&window.scrollY+window.innerHeight>el.offsetTop+100){tracked[id]=true;ev(evName)}}
+window.addEventListener('scroll',function(){
+  trackOnce('benefitsSection','main_scroll_benefits');
+  trackOnce('pricingSection','main_scroll_pricing');
+  trackOnce('dashSection','main_scroll_dashboard');
+  var hero=document.getElementById('heroSection'),bar=document.getElementById('floatBar'),gate=document.getElementById('scrollGate');
+  if(hero&&bar){var pastHero=window.scrollY>hero.offsetTop+hero.offsetHeight;var gateVis=gate&&gate.classList.contains('show');bar.classList.toggle('show',pastHero&&!gateVis)}
+},{passive:true});
+var pCta=document.getElementById('pricingCta');if(pCta)pCta.addEventListener('click',function(){var g=document.getElementById('scrollGate');if(g){g.classList.add('show');ev('main_pricing_cta',{cta:'pricing'})}});
+var hCta=document.getElementById('heroCta');if(hCta)hCta.addEventListener('click',function(){var g=document.getElementById('scrollGate');if(g){g.classList.add('show');ev('main_hero_cta',{cta:'hero'})}});
+document.getElementById('floatCta').addEventListener('click',function(){var g=document.getElementById('scrollGate');if(g){g.classList.add('show');ev('main_float_cta',{cta:'float'})}});
+var gateClose=document.getElementById('gateClose');
+var gateDismissY=0;
+if(gateClose)gateClose.addEventListener('click',function(){var g=document.getElementById('scrollGate');if(g){g.classList.remove('show');gateDismissY=window.scrollY}});
+window.addEventListener('scroll',function(){var g=document.getElementById('scrollGate');if(g&&!g.classList.contains('show')&&gateDismissY>0&&window.scrollY>gateDismissY+window.innerHeight){g.classList.add('show');gateDismissY=0}},{passive:true});
+document.querySelectorAll('[data-mlang]').forEach(function(btn){btn.addEventListener('click',function(){var u=new URL(window.location);u.searchParams.set('lang',this.dataset.mlang);window.location=u.toString()})});
+document.addEventListener('click',function(e){var l=e.target.closest('[data-lang]');if(l){e.preventDefault();e.stopPropagation();var u=new URL(window.location);u.searchParams.set('lang',l.dataset.lang);window.location=u.toString()}},true);
+document.querySelectorAll('a[href*="instagram"]').forEach(function(a){a.addEventListener('click',function(){ev('main_insta',{location:a.closest('.scroll-gate')?'gate':a.closest('.modal-bg')?'exit':'other'})})});
+})();
+</script>""".replace("__V__", variant).replace("__L__", lang)
+
+        # --- Landing HTML (variant-branched) ---
+        ko_on = "on" if lang == "ko" else ""
+        en_on = "on" if lang == "en" else ""
+
+        nav_html = f"""<div class="landing-nav">
+<a href="/business?lang={lang}" class="ln-logo">LASH PRO</a>
+<div class="ln-lang">
+<button data-mlang="ko" class="{ko_on}">KO</button>
+<button data-mlang="en" class="{en_on}">EN</button>
+</div>
+</div>"""
+
+        features_html = f"""<section class="ln-pricing ln-reveal" id="pricingSection">
+<h3 class="ln-feats-h">{T["owner_feats"]}</h3>
+<ul class="ln-pfeats ln-stagger">
+<li>{T["pf1"]}</li>
+<li>{T["pf2"]}</li>
+<li>{T["pf3"]}</li>
+<li>{T["pf4"]}</li>
+<li>{T["pf5"]}</li>
+</ul>
+<button class="ln-pcta" id="pricingCta">{T["pricing_cta"]}</button>
+</section>"""
+
+        trans_html = f"""<section class="ln-trans ln-reveal">
+<h2 class="ln-sh">{T["dash_h"]}</h2>
+<p>{T["dash_sub"]}</p>
+<span class="ln-arr">\u2193</span>
+</section>"""
+
+        duo_html_b = f"""<section class="ln-duo ln-reveal" id="pricingSection">
+<div class="ln-duo-phone">
+<p>{T["app_preview"]}</p>
+<div class="ln-phone"><iframe src="/waitlist?lang={lang}" loading="lazy"></iframe></div>
+</div>
+<div class="ln-duo-feats">
+<h3>{T["owner_feats"]}</h3>
+<ul class="ln-pfeats ln-stagger">
+<li>{T["pf1"]}</li>
+<li>{T["pf2"]}</li>
+<li>{T["pf3"]}</li>
+<li>{T["pf4"]}</li>
+<li>{T["pf5"]}</li>
+</ul>
+<button class="ln-pcta" id="pricingCta">{T["pricing_cta"]}</button>
+</div>
+</section>"""
+
+        if variant == "b":
+            # B: short — Hero(다른 카피 + CTA) → Duo(폰+기능) → Dashboard
+            landing_html = f"""
+{nav_html}
+<div class="ln-wrap">
+<section class="ln-hero" id="heroSection">
+<h1>{T["hero_h_b"]}</h1>
+<p>{T["hero_sub_b"]}</p>
+<button class="ln-hero-cta" id="heroCta">{T["hero_cta_b"]}</button>
+</section>
+{duo_html_b}
+{trans_html}
+</div>
+"""
+        else:
+            # A: full — Hero → Benefits → How it works + Phone → Features → Dashboard
+            landing_html = f"""
+{nav_html}
+<div class="ln-wrap">
+<section class="ln-hero" id="heroSection">
+<h1>{T["hero_h"]}</h1>
+<p>{T["hero_sub"]}</p>
+</section>
+<section class="ln-benefits ln-reveal" id="benefitsSection">
+<div class="ln-bgrid ln-stagger">
+<div class="ln-bcard"><h3>{T["b1"]}</h3><p>{T["b1_d"]}</p></div>
+<div class="ln-bcard"><h3>{T["b2"]}</h3><p>{T["b2_d"]}</p></div>
+<div class="ln-bcard"><h3>{T["b3"]}</h3><p>{T["b3_d"]}</p></div>
+</div>
+</section>
+<section class="ln-how ln-reveal" id="howSection">
+<h2 class="ln-sh">{T["how_h"]}</h2>
+<div class="ln-how-duo">
+<div class="ln-how-phone">
+<p>{T["app_preview"]}</p>
+<div class="ln-phone"><iframe src="/waitlist?lang={lang}" loading="lazy"></iframe></div>
+</div>
+<div class="ln-steps ln-stagger">
+<div class="ln-step"><span class="ln-sn">01</span><div><h4>{T["s1"]}</h4><p>{T["s1_d"]}</p></div></div>
+<div class="ln-step"><span class="ln-sn">02</span><div><h4>{T["s2"]}</h4><p>{T["s2_d"]}</p></div></div>
+<div class="ln-step"><span class="ln-sn">03</span><div><h4>{T["s3"]}</h4><p>{T["s3_d"]}</p></div></div>
+<div class="ln-step"><span class="ln-sn">04</span><div><h4>{T["pf4"]}</h4><p>{T["pf4_d"]}</p></div></div>
+<div class="ln-step"><span class="ln-sn">05</span><div><h4>{T["pf5"]}</h4><p>{T["pf5_d"]}</p></div></div>
+</div>
+</div>
+</section>
+{trans_html}
+</div>
+"""
+
+        float_html = f'<div class="float-bar" id="floatBar"><button id="floatCta">{T["float_cta"]}</button></div>'
+
+        # --- GA4 + universal click tracking ---
+        ga4_id = "G-N4YRH5Q9LP"  # TODO: replace with real GA4 measurement ID
+        ga4_js = f"""<script async src="https://www.googletagmanager.com/gtag/js?id={ga4_id}"></script>
+<script>window.dataLayer=window.dataLayer||[];function gtag(){{dataLayer.push(arguments)}}gtag('js',new Date());gtag('config','{ga4_id}',{{page_title:'main',custom_map:{{dimension1:'variant',dimension2:'lang'}}}});gtag('set',{{variant:'{variant}',lang:'{lang}'}});</script>"""
+
+        click_track_js = """<script>
+(function(){
+function sec(el){var s=el.closest('section,.landing-nav,.float-bar,.scroll-gate,.modal-bg,.dashboard-embed');if(!s)return'unknown';return s.id||s.className.split(/\\s/)[0]||'unknown'}
+function label(el){return(el.textContent||'').trim().slice(0,40)||el.id||el.className.split(/\\s/)[0]||el.tagName}
+document.addEventListener('click',function(e){
+  var t=e.target.closest('a,button,[data-view],[data-lang],[data-mlang]');
+  if(!t)return;
+  var d={el:t.tagName.toLowerCase(),id:t.id||undefined,text:label(t),section:sec(t),href:t.href||undefined};
+  // self-hosted event
+  fetch('/api/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({event:'click',page:'main',lang:document.documentElement.lang,variant:'__V__',sid:sessionStorage.getItem('m_sid')||'',ts:new Date().toISOString(),click:d})}).catch(function(){});
+  // GA4 event
+  if(typeof gtag==='function')gtag('event','click',{event_category:d.section,event_label:d.text,element_id:d.id,element_tag:d.el});
+});
+})();
+</script>""".replace("__V__", variant)
+
+        # --- Assemble full page ---
+        html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lash Pro \u2014 {T["title"]}</title>
+{ga4_js}
+{biz_styles}
+{landing_css}
+</head><body>
+{landing_html}
+<section class="dashboard-embed" id="dashSection">
+{dash_body}
+</section>
+{gate}
+{float_html}
+{tracking_js}
+{click_track_js}
+</body></html>"""
+
+        return self._send_html(html)
+
+    def _demo(self):
+        """Demo page: business intro → dashboard preview → blur gate + lead capture."""
+        from urllib.parse import urlparse, parse_qs
+        qs = parse_qs(urlparse(self.path).query)
+        lang = qs.get("lang", ["ko"])[0]
+        if lang not in ("ko", "en"):
+            lang = "ko"
+
+        t = {
+            "ko": {
+                "h1": "고객이 직접 체험하고\n예약하는 시대",
+                "sub": "속눈썹 AR 체험 링크 하나로, 상담 없이도 예약이 완성됩니다.",
+                "what_h": "어떤 서비스인가요?",
+                "what_p": "고객에게 우리 샵의 체험 링크를 보내면, 카메라로 속눈썹 디자인을 실시간 체험하고 바로 예약합니다.",
+                "flow_h": "고객 사용 흐름",
+                "f1": "샵에서 체험 링크 전송",
+                "f2": "고객이 카메라로 디자인 체험",
+                "f3": "마음에 드는 디자인 선택 → 예약",
+                "impact_h": "예상 임팩트",
+                "i1_n": "10", "i1_u": "분", "i1_l": "상담 시간", "i1_d": "30분 → 10분",
+                "i2_n": "0", "i2_u": "건", "i2_l": "시술 후 불만", "i2_d": "미리 확인하니까",
+                "i3_n": "2", "i3_u": "배", "i3_l": "예약 전환", "i3_d": "체험 → 바로 예약",
+                "dash_h": "샵 대시보드 미리보기",
+                "dash_menu1": "디자인 관리",
+                "dash_menu2": "예약 현황",
+                "dash_menu3": "고객 체험 로그",
+                "dash_menu4": "매출 분석",
+                "dash_row1": "내추럴 C컬", "dash_v1": "체험 42회", "dash_b1": "예약 12건",
+                "dash_row2": "글래머 볼륨", "dash_v2": "체험 38회", "dash_b2": "예약 9건",
+                "dash_row3": "캣아이", "dash_v3": "체험 25회", "dash_b3": "예약 7건",
+                "dash_row4": "돌리 풍성", "dash_v4": "체험 18회", "dash_b4": "예약 4건",
+                "gate_h": "서비스 준비 중이에요",
+                "gate_p": "연락처를 남겨주시면 최초 고객용 무료 체험을 제공하고,\n출시 소식을 가장 먼저 보내드려요.",
+                "gate_phone": "가게 전화번호",
+                "gate_email": "이메일",
+                "gate_btn": "무료 체험 신청하기",
+                "gate_ok": "신청 완료! 출시되면 가장 먼저 연락드릴게요.",
+            },
+            "en": {
+                "h1": "Customers try first,\nthen book",
+                "sub": "One AR try-on link — bookings happen without lengthy consultations.",
+                "what_h": "What is this?",
+                "what_p": "Send your salon's try-on link to clients. They preview lash designs on camera and book their favorite — instantly.",
+                "flow_h": "Customer journey",
+                "f1": "Salon sends try-on link",
+                "f2": "Customer tries designs on camera",
+                "f3": "Picks a design → books appointment",
+                "impact_h": "Expected impact",
+                "i1_n": "10", "i1_u": "min", "i1_l": "Consultation", "i1_d": "30 → 10 min",
+                "i2_n": "0", "i2_u": "", "i2_l": "Complaints", "i2_d": "They previewed first",
+                "i3_n": "2", "i3_u": "x", "i3_l": "Booking rate", "i3_d": "Try-on → book",
+                "dash_h": "Dashboard preview",
+                "dash_menu1": "Designs",
+                "dash_menu2": "Bookings",
+                "dash_menu3": "Try-on logs",
+                "dash_menu4": "Revenue",
+                "dash_row1": "Natural C-curl", "dash_v1": "42 try-ons", "dash_b1": "12 bookings",
+                "dash_row2": "Glamour Volume", "dash_v2": "38 try-ons", "dash_b2": "9 bookings",
+                "dash_row3": "Cat Eye", "dash_v3": "25 try-ons", "dash_b3": "7 bookings",
+                "dash_row4": "Dolly Full", "dash_v4": "18 try-ons", "dash_b4": "4 bookings",
+                "gate_h": "We're still building",
+                "gate_p": "Leave your contact info — we'll give you a free trial\nas one of our first partners, plus launch updates.",
+                "gate_phone": "Studio phone number",
+                "gate_email": "Email",
+                "gate_btn": "Get free trial",
+                "gate_ok": "You're in! We'll reach out first when we launch.",
+            },
+        }[lang]
+
+        html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lash Pro — Demo</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;900&family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
+@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css');
+*{{box-sizing:border-box;margin:0;padding:0}}
+:root{{--ink:#0d0e0f;--muted:#60645d;--bg:#f4f4f2;--paper:#fff;--green:#356f00;--line:#d1d4cc;--ui:'Geist','Inter','Pretendard',sans-serif;--display:'Geist','Inter Tight','Pretendard',sans-serif;--mono:'Geist Mono','Pretendard',monospace}}
+body{{font:14px/1.65 var(--ui);background:var(--bg);color:var(--ink);min-height:100dvh;-webkit-font-smoothing:antialiased;overflow-x:hidden}}
+a{{color:inherit;text-decoration:none}}
+.top{{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;position:sticky;top:0;z-index:20;background:rgba(244,244,242,.8);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-bottom:1px solid rgba(0,0,0,.08)}}
+.logo{{font:900 18px/1 var(--display);letter-spacing:-.055em}}
+.back{{font:13px var(--mono);color:var(--muted)}}
+.wrap{{max-width:520px;margin:0 auto;padding:40px 20px 120px}}
+/* hero */
+.demo-h1{{font:800 clamp(28px,6vw,38px)/1.15 var(--display);letter-spacing:-.05em}}
+:lang(ko) .demo-h1{{font-family:'Pretendard',var(--display);letter-spacing:-.04em}}
+.demo-sub{{margin:12px 0 0;color:var(--muted);font-size:14px;line-height:1.7}}
+/* sections */
+.sec{{margin-top:36px}}
+.sec-h{{font:700 16px/1.3 var(--display);letter-spacing:-.03em;margin:0 0 16px;padding-bottom:10px;border-bottom:1px solid var(--line)}}
+:lang(ko) .sec-h{{font-family:'Pretendard',var(--display)}}
+.what-p{{font-size:14px;line-height:1.75;color:var(--muted)}}
+/* flow steps */
+.flow{{display:grid;gap:10px}}
+.fl{{display:flex;align-items:center;gap:14px;padding:14px 16px;background:rgba(255,255,255,.45);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.4);border-radius:14px;font-size:14px}}
+.fl .sn{{width:28px;height:28px;display:flex;align-items:center;justify-content:center;background:var(--green);color:white;font:700 13px var(--mono);border-radius:8px;flex-shrink:0}}
+/* impact stats */
+.stats{{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:16px}}
+.stat{{padding:0 16px}}
+.stat:first-child{{padding-left:0}}
+.stat:last-child{{border-right:0}}
+.stat+.stat{{border-left:1px solid var(--line)}}
+.stat span{{display:block;font:11px/1.6 var(--mono);color:var(--muted);text-transform:uppercase}}
+.stat strong{{display:block;font:900 clamp(28px,6vw,40px)/1.1 var(--display);letter-spacing:-.06em;margin-top:8px}}
+.stat strong i{{font-style:normal;font:500 14px var(--mono)}}
+.stat:last-child strong{{color:var(--green)}}
+.stat small{{display:block;font:11px/1.5 var(--mono);color:var(--green);margin-top:6px}}
+/* dashboard mock */
+.dash{{margin-top:16px;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--paper)}}
+.dash-nav{{display:flex;border-bottom:1px solid var(--line);font:12px var(--mono)}}
+.dash-nav span{{flex:1;padding:10px 0;text-align:center;color:var(--muted)}}
+.dash-nav span:first-child{{color:var(--ink);font-weight:600;border-bottom:2px solid var(--green)}}
+.dash-row{{display:grid;grid-template-columns:1fr auto auto;gap:8px;padding:14px 16px;border-bottom:1px solid rgba(0,0,0,.04);font-size:13px;align-items:center}}
+.dash-row:last-child{{border-bottom:0}}
+.dash-row b{{font-weight:600}}
+.dash-row .dv{{color:var(--muted);font:12px var(--mono)}}
+.dash-row .db{{color:var(--green);font:12px var(--mono);font-weight:600}}
+/* blur gate */
+.blur-zone{{position:relative;margin-top:-1px}}
+.blur-zone::before{{content:'';position:absolute;top:-100px;left:-20px;right:-20px;bottom:0;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);background:linear-gradient(to bottom,rgba(244,244,242,0) 0%,rgba(244,244,242,.65) 25%,rgba(244,244,242,.92) 100%);z-index:1;pointer-events:none}}
+.gate{{position:relative;z-index:2;padding:28px 20px;background:rgba(255,255,255,.65);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.5);border-radius:18px;text-align:center;margin-top:-30px}}
+.gate h3{{font:700 18px/1.3 var(--display);letter-spacing:-.03em;margin:0 0 8px}}
+:lang(ko) .gate h3{{font-family:'Pretendard',var(--display)}}
+.gate>p{{font-size:13px;color:var(--muted);line-height:1.7;white-space:pre-line;margin:0 0 20px}}
+.gate input{{display:block;width:100%;height:44px;padding:0 14px;border:1px solid var(--line);background:rgba(255,255,255,.7);font:14px var(--ui);color:var(--ink);margin-bottom:10px;outline:none;border-radius:10px;text-align:left}}
+.gate input:focus{{border-color:var(--green)}}
+.gate input::placeholder{{color:#a0a399}}
+.gate button{{display:block;width:100%;height:46px;background:var(--green);border:0;color:white;font:600 14px var(--ui);cursor:pointer;border-radius:12px}}
+.gate button:hover{{background:#2a5900}}
+.gate-ok{{display:none;padding:16px;background:rgba(229,234,220,.6);color:#2d4c1a;font:500 14px/1.5 var(--ui);border-radius:10px;margin-top:10px}}
+.gate-ok.show{{display:block}}
+.gate form.hide{{display:none}}
+@media(max-width:420px){{.stats{{grid-template-columns:1fr;gap:14px}}.stat+.stat{{border-left:0;border-top:1px solid var(--line);padding:14px 0 0}}}}
+</style></head><body>
+<nav class="top"><a href="/business?lang={lang}" class="logo">LASH PRO</a><a href="/business?lang={lang}" class="back">{"← 돌아가기" if lang == "ko" else "← Back"}</a></nav>
+<div class="wrap">
+
+<h1 class="demo-h1">{t["h1"].replace(chr(10),"<br>")}</h1>
+<p class="demo-sub">{t["sub"]}</p>
+
+<div class="sec">
+<h2 class="sec-h">{t["what_h"]}</h2>
+<p class="what-p">{t["what_p"]}</p>
+</div>
+
+<div class="sec">
+<h2 class="sec-h">{t["flow_h"]}</h2>
+<div class="flow">
+<div class="fl"><span class="sn">1</span><span>{t["f1"]}</span></div>
+<div class="fl"><span class="sn">2</span><span>{t["f2"]}</span></div>
+<div class="fl"><span class="sn">3</span><span>{t["f3"]}</span></div>
+</div>
+</div>
+
+<div class="sec">
+<h2 class="sec-h">{t["impact_h"]}</h2>
+<div class="stats">
+<div class="stat"><span>{t["i1_l"]}</span><strong>{t["i1_n"]}<i>{t["i1_u"]}</i></strong><small>{t["i1_d"]}</small></div>
+<div class="stat"><span>{t["i2_l"]}</span><strong>{t["i2_n"]}<i>{t["i2_u"]}</i></strong><small>{t["i2_d"]}</small></div>
+<div class="stat"><span>{t["i3_l"]}</span><strong>{t["i3_n"]}<i>{t["i3_u"]}</i></strong><small>{t["i3_d"]}</small></div>
+</div>
+</div>
+
+<div class="sec">
+<h2 class="sec-h">{t["dash_h"]}</h2>
+<div class="dash">
+<div class="dash-nav"><span>{t["dash_menu1"]}</span><span>{t["dash_menu2"]}</span><span>{t["dash_menu3"]}</span><span>{t["dash_menu4"]}</span></div>
+<div class="dash-row"><b>{t["dash_row1"]}</b><span class="dv">{t["dash_v1"]}</span><span class="db">{t["dash_b1"]}</span></div>
+<div class="dash-row"><b>{t["dash_row2"]}</b><span class="dv">{t["dash_v2"]}</span><span class="db">{t["dash_b2"]}</span></div>
+<div class="blur-zone">
+<div class="dash-row"><b>{t["dash_row3"]}</b><span class="dv">{t["dash_v3"]}</span><span class="db">{t["dash_b3"]}</span></div>
+<div class="dash-row"><b>{t["dash_row4"]}</b><span class="dv">{t["dash_v4"]}</span><span class="db">{t["dash_b4"]}</span></div>
+<div class="gate">
+<h3>{t["gate_h"]}</h3>
+<p>{t["gate_p"]}</p>
+<form id="gateForm" onsubmit="return submitGate(event)">
+<input type="tel" name="phone" placeholder="{t["gate_phone"]}" required>
+<input type="email" name="email" placeholder="{t["gate_email"]}" required>
+<button type="submit">{t["gate_btn"]}</button>
+</form>
+<div class="gate-ok" id="gateOk">{t["gate_ok"]}</div>
+</div>
+</div>
+</div>
+</div>
+
+</div>
+<script>
+function _sid(){{var s=sessionStorage.getItem("wl_sid");if(!s){{s=Date.now().toString(36)+Math.random().toString(36).slice(2,7);sessionStorage.setItem("wl_sid",s)}};return s}}
+function ev(name,data){{fetch("/api/events",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify(Object.assign({{event:name,page:"demo",lang:"{lang}",sid:_sid(),ts:new Date().toISOString()}},data||{{}}))}}).catch(function(){{}})}}
+ev("demo_view");
+function submitGate(e){{e.preventDefault();var f=e.target;var phone=f.phone.value.trim();var email=f.email.value.trim();if(!phone||!email)return false;ev("demo_lead",{{phone:phone,email:email}});f.classList.add("hide");document.getElementById("gateOk").classList.add("show");return false}}
+</script></body></html>"""
+        return self._send_html(html)
+
+    def _analytics(self):
+        """Server-rendered analytics dashboard: funnel, sources, recent sessions, design popularity."""
+        from collections import defaultdict
+        from datetime import datetime, timezone
+        events_path = os.path.join(HERE, "runs", "events.jsonl")
+        events = []
+        if os.path.exists(events_path):
+            with open(events_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            events.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        # Group by session
+        sessions = defaultdict(list)
+        for e in events:
+            sessions[e.get("sid", "?")].append(e)
+
+        # Unique visitors
+        total_sids = len(sessions)
+        today_sids = len({sid for sid, evts in sessions.items() if any(e.get("ts", "").startswith(today) for e in evts)})
+
+        # Funnel: count unique sessions that reached each screen
+        FUNNEL_SCREENS = ["hero", "design", "camera", "live", "processing", "result"]
+        FUNNEL_EVENTS = {"capture": "capture", "result_save": "save", "booking_click": "book"}
+        funnel = {}
+        for name in FUNNEL_SCREENS:
+            funnel[name] = len({sid for sid, evts in sessions.items()
+                                if any(e.get("event") == "screen_view" and e.get("name") == name for e in evts)})
+        for evt_type, label in FUNNEL_EVENTS.items():
+            funnel[label] = len({sid for sid, evts in sessions.items()
+                                 if any(e.get("event") == evt_type for e in evts)})
+
+        # Sources
+        sources = defaultdict(set)
+        for sid, evts in sessions.items():
+            src = evts[0].get("from", "direct") if evts else "direct"
+            sources[src].add(sid)
+
+        # Design popularity
+        design_counts = defaultdict(int)
+        for e in events:
+            if e.get("event") == "design_select":
+                design_counts[e.get("design_id", "?")] += 1
+
+        # Waitlist metrics
+        wl_views = defaultdict(int)   # page -> count
+        wl_ctas = defaultdict(int)    # (page, action) -> count
+        for e in events:
+            if e.get("event") == "waitlist_view":
+                wl_views[e.get("page", "?")] += 1
+            elif e.get("event") == "waitlist_cta":
+                wl_ctas[(e.get("page", "?"), e.get("action", "?"))] += 1
+
+        # Recent 10 sessions (most recent first)
+        recent = []
+        for sid, evts in sessions.items():
+            evts_sorted = sorted(evts, key=lambda e: e.get("ts", ""))
+            first = evts_sorted[0] if evts_sorted else {}
+            last = evts_sorted[-1] if evts_sorted else {}
+            screen_names = [e.get("name") for e in evts_sorted if e.get("event") == "screen_view" and e.get("name")]
+            designs = [e.get("design_id") for e in evts_sorted if e.get("event") == "design_select"]
+            reached = screen_names[-1] if screen_names else "—"
+            actions = [e.get("event") for e in evts_sorted if e.get("event") in ("capture", "result_save", "booking_click")]
+            recent.append({
+                "sid": sid[:12],
+                "from": first.get("from", "?"),
+                "shop": first.get("shop") or "—",
+                "started": first.get("ts", "?")[:19].replace("T", " "),
+                "reached": reached,
+                "designs": ", ".join(designs[:5]) or "—",
+                "actions": ", ".join(actions) or "—",
+                "events": len(evts_sorted),
+            })
+        recent.sort(key=lambda r: r["started"], reverse=True)
+        recent = recent[:10]
+
+        # Build HTML
+        esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        funnel_html = ""
+        prev_count = None
+        for label in FUNNEL_SCREENS + list(FUNNEL_EVENTS.values()):
+            count = funnel.get(label, 0)
+            pct = ""
+            if prev_count and prev_count > 0:
+                pct = f" ({round(count / prev_count * 100)}%)"
+            bar_w = min(100, round(count / max(1, total_sids) * 100))
+            funnel_html += f'<div style="margin:4px 0"><span style="display:inline-block;width:80px;font-size:13px">{esc(label)}</span><span style="display:inline-block;width:{bar_w}%;min-width:2px;height:18px;background:#75506a;border-radius:3px;vertical-align:middle"></span> <b>{count}</b>{pct}</div>\n'
+            prev_count = count
+
+        sources_html = ""
+        for src, sids in sorted(sources.items(), key=lambda x: -len(x[1])):
+            sources_html += f"<tr><td>{esc(src)}</td><td><b>{len(sids)}</b></td></tr>\n"
+
+        designs_html = ""
+        for d, cnt in sorted(design_counts.items(), key=lambda x: -x[1]):
+            designs_html += f"<tr><td>{esc(d)}</td><td><b>{cnt}</b></td></tr>\n"
+
+        recent_html = ""
+        for r in recent:
+            recent_html += f'<tr><td>{esc(r["sid"])}</td><td>{esc(r["from"])}</td><td>{esc(r["shop"])}</td><td>{esc(r["started"])}</td><td>{esc(r["reached"])}</td><td>{esc(r["designs"])}</td><td>{esc(r["actions"])}</td><td>{r["events"]}</td></tr>\n'
+
+        html = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lash Pro Analytics</title>
+<meta http-equiv="refresh" content="30">
+<style>
+*{{box-sizing:border-box}}body{{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:16px;background:#f5f3f0;color:#21191d;max-width:720px;margin:0 auto}}
+h1{{font-size:20px;margin:0 0 4px}}h2{{font-size:15px;margin:20px 0 8px;color:#75506a}}
+.card{{background:#fff;border-radius:12px;padding:16px;margin:12px 0;box-shadow:0 1px 4px rgba(0,0,0,.06)}}
+.stat{{display:inline-block;text-align:center;margin:0 20px 0 0}}.stat b{{font-size:28px;display:block}}.stat small{{color:#786b71;font-size:12px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}th{{color:#786b71;font-size:11px;text-transform:uppercase}}
+</style></head><body>
+<h1>Lash Pro Analytics</h1>
+<p style="color:#786b71;font-size:12px;margin:0">Auto-refresh 30s &middot; {esc(today)} &middot; {len(events)} events</p>
+
+<div class="card">
+<div class="stat"><b>{today_sids}</b><small>today</small></div>
+<div class="stat"><b>{total_sids}</b><small>total visitors</small></div>
+</div>
+
+<div class="card"><h2>Funnel</h2>{funnel_html}</div>
+
+<div class="card"><h2>Sources</h2><table><tr><th>from</th><th>visitors</th></tr>{sources_html}</table></div>
+
+<div class="card"><h2>Design Popularity</h2><table><tr><th>design</th><th>clicks</th></tr>{designs_html or '<tr><td colspan="2" style="color:#999">no data yet</td></tr>'}</table></div>
+
+<div class="card"><h2>Waitlist</h2>
+<table><tr><th>page</th><th>views</th><th>CTA clicks</th><th>conv %</th></tr>
+{"".join(f'<tr><td>{esc(p)}</td><td><b>{wl_views[p]}</b></td><td><b>{sum(v for (pg,a),v in wl_ctas.items() if pg==p)}</b></td><td>{round(sum(v for (pg,a),v in wl_ctas.items() if pg==p)/wl_views[p]*100) if wl_views[p] else 0}%</td></tr>' for p in ("consumer","business")) if any(wl_views.values()) else '<tr><td colspan="4" style="color:#999">no waitlist data yet</td></tr>'}
+</table>
+{('<table style="margin-top:8px"><tr><th>action</th><th>clicks</th></tr>' + "".join(f"<tr><td>{esc(p)}:{esc(a)}</td><td><b>{c}</b></td></tr>" for (p,a),c in sorted(wl_ctas.items(), key=lambda x:-x[1])) + "</table>") if wl_ctas else ""}
+</div>
+
+<div class="card"><h2>Recent Sessions</h2>
+<div style="overflow-x:auto"><table><tr><th>sid</th><th>from</th><th>shop</th><th>started</th><th>reached</th><th>designs</th><th>actions</th><th>#</th></tr>
+{recent_html or '<tr><td colspan="8" style="color:#999">no sessions yet</td></tr>'}
+</table></div></div>
+
+</body></html>"""
+        return self._send_html(html)
 
     def do_tryon(self):
         global GEMINI_IMAGE_MODEL, OPENAI_IMAGE_MODEL
@@ -644,6 +1982,89 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(200, {"ok": True})
         except Exception as e:  # noqa: BLE001
             return self._json(500, {"error": str(e)})
+
+    def _create_design(self):
+        n = int(self.headers.get("Content-Length", 0))
+        try:
+            req = json.loads(self.rfile.read(n))
+            data_url = req.get("image", "")
+            name = (req.get("name") or "").strip()[:100]
+            desc = (req.get("description") or "").strip()[:100]
+            shop_id = (req.get("shop_id") or "default").strip()[:50]
+            if not data_url:
+                return self._json(400, {"error": "image required"})
+            mt, b64 = split_data_url(data_url)
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mt, "jpg")
+            design_id = str(int(time.time() * 1000))
+            img_file = design_id + "." + ext
+            uploads = os.path.join(HERE, "uploads")
+            os.makedirs(uploads, exist_ok=True)
+            with open(os.path.join(uploads, img_file), "wb") as f:
+                f.write(base64.b64decode(b64))
+            lashmap = None
+            try:
+                lashmap = translate(b64, mt)
+            except Exception as e:
+                sys.stderr.write("design analysis: %s\n" % e)
+            # Auto-generate sprite if lash photo detected
+            sprite_data = None
+            if lashmap and lashmap.get("is_lash_photo"):
+                sprite_data = _auto_sprite(b64, mt, lashmap, design_id, uploads)
+            design = {"id": design_id, "name": name or "Untitled", "description": desc,
+                      "image_file": img_file, "lashmap": lashmap, "shop_id": shop_id,
+                      "sprite": sprite_data,
+                      "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            designs = load_designs()
+            designs.append(design)
+            save_designs(designs)
+            sys.stderr.write("design created: %s (%s)\n" % (design_id, name))
+            return self._json(201, design_out(design))
+        except Exception as e:
+            sys.stderr.write("design create: ERR %s\n" % e)
+            return self._json(500, {"error": str(e)})
+
+    def do_PUT(self):
+        if self.path.startswith("/api/designs/"):
+            design_id = self.path[len("/api/designs/"):]
+            n = int(self.headers.get("Content-Length", 0))
+            try:
+                req = json.loads(self.rfile.read(n))
+                designs = load_designs()
+                for d in designs:
+                    if d["id"] == design_id:
+                        if "name" in req:
+                            d["name"] = (req["name"] or "").strip()[:100]
+                        if "description" in req:
+                            d["description"] = (req["description"] or "").strip()[:100]
+                        save_designs(designs)
+                        return self._json(200, design_out(d))
+                return self._json(404, {"error": "design not found"})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
+        self._json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        if self.path.startswith("/api/designs/"):
+            design_id = self.path[len("/api/designs/"):]
+            designs = load_designs()
+            found = None
+            for i, d in enumerate(designs):
+                if d["id"] == design_id:
+                    found = designs.pop(i)
+                    break
+            if not found:
+                return self._json(404, {"error": "design not found"})
+            if found.get("image_file"):
+                p = os.path.join(HERE, "uploads", found["image_file"])
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            save_designs(designs)
+            sys.stderr.write("design deleted: %s\n" % design_id)
+            return self._json(200, {"ok": True})
+        self._json(404, {"error": "not found"})
 
 
 if __name__ == "__main__":

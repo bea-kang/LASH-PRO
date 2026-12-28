@@ -185,7 +185,7 @@ def _uv_of(eye, which="root"):
     return fwd, inv, w
 
 
-def lash_map(out_img, eye_out, which="root", u_rng=(-0.35, 1.45), v_rng=(-0.04, 0.75), res=1000, thr=14.0, soft=34.0, gap=0.06, chroma=None):
+def lash_map(out_img, eye_out, which="root", u_rng=(-0.35, 1.45), v_rng=(-0.04, 0.75), res=1000, thr=3.0, soft=18.0, gap=0.06, chroma=None):
     """생성 결과 → (u,v) 격자의 속눈썹 매트 (alpha, rgb). 배경(70퍼센타일)보다 어두운 픽셀. 눈썹은 갭 컷으로 제거."""
     a = _np(out_img); H, W = a.shape[:2]
     fwd, inv, w = _uv_of(eye_out, which)
@@ -203,32 +203,65 @@ def lash_map(out_img, eye_out, which="root", u_rng=(-0.35, 1.45), v_rng=(-0.04, 
     while t < H // 4 and lum[t].mean() < 40: t += 1
     while b > H * 3 // 4 and lum[b].mean() < 40: b -= 1
     inside = (X >= l + 3) & (X <= r - 3) & (Y >= t + 3) & (Y <= b - 3)
-    bg = np.percentile(L[inside], 70) if inside.any() else 200
-    alpha = np.clip((bg - L - thr) / soft, 0, 1) * inside
-    # 붉은/갈색 픽셀(쌍꺼풀 선, 눈꺼풀 가장자리, 피부 그림자) 제외: 속눈썹은 무채색~짙은 갈색이고 아주 어둡다
+    # 로컬 적응 임계값: 각 (u,v) 위치의 주변 피부 밝기를 기준으로 추출.
+    # 커널이 충분히 크면(눈 너비의 ~10%) 개별 가닥(1-2% 폭)이 로컬 평균을 왜곡하지 않음.
+    from scipy.ndimage import uniform_filter, maximum_filter, binary_erosion, binary_dilation
+    kern = max(30, int(nu * 0.10))                         # 눈 너비의 ~10% ≈ 100px @res=1000
+    # maximum_filter: 커널 안에서 가장 밝은 값 → 로컬 피부(속눈썹 아닌) 밝기에 가까움.
+    # uniform_filter(max결과): 약간 평활화해서 노이즈 제거.
+    local_max = maximum_filter(L, size=kern)
+    local_bg = uniform_filter(local_max, size=kern // 2)
+    # inside 바깥은 0이므로 가장자리에서 bg가 떨어지지 않게 클램프
+    global_bg = np.percentile(L[inside], 85) if inside.any() else 200
+    local_bg = np.where(inside, np.maximum(local_bg, L * 0.5), global_bg)
+    # v-dependent threshold: 뿌리 근처(|v| < 0.1)는 약간 엄격하게 → 에지 필터 보조.
+    thr_at_v = thr + np.clip((0.1 - np.abs(V)) / 0.08, 0, 1) * 10
+    alpha = np.clip((local_bg - L - thr_at_v) / soft, 0, 1) * inside
+    # 로컬 대비 신뢰도: 로컬 bg보다 훨씬 어두우면 가닥(strand)일 확률 높음.
+    # 피부 그림자/경계는 차이가 작고(10-30), 속눈썹 가닥은 차이가 큼(40-80).
+    darkness_conf = np.clip((local_bg - L) / 60, 0, 1)
+    # 피부톤 거부 (보조적): 에지 필터가 주 피부 제거 담당. 여기선 밝고 따뜻한 픽셀만 약하게 감쇠.
     rb = rgb[..., 0] - rgb[..., 2]
-    alpha = alpha * np.where(L > 40, 1 - np.clip((rb - 45) / 35, 0, 1), 1)   # 강한 붉은기만 (쌍꺼풀 선·점막). 가닥 가장자리의 갈색은 유지
-    if chroma:                                             # 채도 거부 (2026-10-31, 라이브 스프라이트용): 천·머리띠·보라/핑크 톤 제품 사진. (시작, 폭)
+    skin_warm = np.clip((rb - 42) / 60, 0, 1) * np.clip((L - 90) / 60, 0, 1)
+    alpha = alpha * (1 - skin_warm * 0.45 * (1 - darkness_conf * 0.85))
+    if chroma:                                             # 채도 거부: 선명한 색(메이크업·천) 차단, 가닥은 보존.
         c0, cw = chroma
         sat = rgb.max(-1) - rgb.min(-1)
-        alpha = alpha * np.where(L > 40, 1 - np.clip((sat - c0) / cw, 0, 1), 1)
-        alpha = alpha * np.where(sat > c0 + cw * 0.5, 0, 1)        # 아주 진한 색(남색 천 등)은 어두워도 속눈썹이 아님
+        bright_factor = np.clip((L - 70) / 50, 0, 1.0)
+        chroma_rej = np.clip((sat - c0) / cw, 0, 1) * bright_factor * (1 - darkness_conf * 0.5)
+        alpha = alpha * np.where(L > 50, 1 - chroma_rej, 1)
+        alpha = alpha * np.where((sat > c0 + cw) & (L > 120) & (darkness_conf < 0.4), 0, 1)
     # 눈 바깥 구간(u<0 또는 u>1)은 눈썹·머리카락이 가까우니 높이 제한
     outside = (U < -0.02) | (U > 1.02)
     alpha = alpha * np.where(outside & (np.abs(V) > 0.45), 0, 1)
-    # 눈썹/머리카락 컷: 각 u 열에서 뿌리에서 멀어지며 gap 이상 빈 구간이 나오면 그 위는 0 (열 단위 벡터화, 2026-10-04: 파이썬 이중 루프 3초 → 수십 ms)
-    dark = alpha > 0.25; gap_n = max(1, int(gap * nv / (v_rng[1] - v_rng[0])))
+    # 눈썹/머리카락 컷: 각 u 열에서 뿌리에서 멀어지며 gap 이상 빈 구간이 나오면 그 위는 0.
+    # v 의존 갭 허용: 뿌리 근처(v<0.15)는 strict (눈썹 분리), 끝(v>0.3)은 lenient (가닥 간 빈 공간 허용).
+    dark = alpha > 0.25
+    gap_base = max(1, int(gap * nv / (v_rng[1] - v_rng[0])))
     order = np.argsort(np.abs(vs))                       # 뿌리(v≈0)에서 먼 쪽으로
+    abs_v_sorted = np.abs(vs[order])
+    # v 에 따라 갭 허용량 증가: 뿌리 근처 gap_base, v>0.3에서 gap_base*3
+    gap_at_v = np.maximum(gap_base, (gap_base * np.clip((abs_v_sorted - 0.12) / 0.2, 1, 3)).astype(np.int32))
     nd = ~dark[order, :]                                 # 정렬된 행 × 열, True = 빈 칸
-    far = np.abs(vs[order]) > 0.12
-    run = np.zeros(nu, np.int32); cut_at = np.full(nu, nv, np.int32)   # 각 열의 컷 시작 행(정렬 기준)
+    far = abs_v_sorted > 0.12
+    run = np.zeros(nu, np.int32); cut_at = np.full(nu, nv, np.int32)
     for r in range(nv):
         run = np.where(nd[r], run + 1, 0)
-        hit = (run > gap_n) & far[r] & (cut_at == nv)
+        hit = (run > gap_at_v[r]) & far[r] & (cut_at == nv)
         cut_at[hit] = r
     rows = np.arange(nv)[:, None]
-    kill = rows > cut_at[None, :]                        # 컷 행 이후(뿌리에서 더 먼 쪽) 전부 0
+    kill = rows > cut_at[None, :]
     a_sorted = alpha[order, :]; a_sorted[kill] = 0; alpha[order, :] = a_sorted
+    # 에지 근접 필터: u+v 방향 최대 그래디언트로 가닥 감지.
+    # u-gradient: 가닥 측면 경계. v-gradient: 가닥 끝단. 둘 중 큰 값으로 가닥 존재 판단.
+    grad_u = np.abs(np.diff(L, axis=1, prepend=L[:, :1]))
+    grad_v = np.abs(np.diff(L, axis=0, prepend=L[:1, :]))
+    grad_max = np.maximum(grad_u, grad_v)
+    nearby_edge = maximum_filter(grad_max, size=(3, 7))      # v±1, u±3
+    edge_conf = np.clip((nearby_edge - 8) / 15, 0, 1)
+    alpha = alpha * np.clip(edge_conf + 0.1, 0, 1)
+    # 필터를 통과한 픽셀은 거의 확실한 가닥 → 알파 강화 (시각적 완성도)
+    alpha = np.clip(alpha * 1.15, 0, 1)
     return alpha.astype(np.float32), rgb.astype(np.float32), (us, vs)
 
 
@@ -305,7 +338,7 @@ def transfer_eye(frame, eye, out_img, eye_out, box, lower=False, blur=None):
     return res, dbg
 
 
-def rect_sprite(img, eye, which="root", lower_thr=30.0, chroma=(45.0, 30.0)):
+def rect_sprite(img, eye, which="root", lower_thr=30.0, chroma=(60.0, 35.0)):
     """레퍼런스 사진 → 펴진 (u,v) RGBA 스프라이트 (라이브 레이어용). x=u(눈앞→눈꼬리), y=v(위가 속눈썹 끝).
     returns dict(png bytes, inner/outer/w 스프라이트 픽셀, up 벡터, ref_lash 가닥 밝기)."""
     if which == "root":
@@ -313,6 +346,29 @@ def rect_sprite(img, eye, which="root", lower_thr=30.0, chroma=(45.0, 30.0)):
     else:
         u_rng, v_rng = (0.06, 0.96), (-0.45, -0.02); kw = dict(thr=lower_thr, soft=30.0, chroma=chroma)
     a, rgb, (us, vs) = lash_map(img.convert("RGB"), eye, which, u_rng=u_rng, v_rng=v_rng, **kw)
+    U, V = np.meshgrid(us, vs)
+    if which == "root":
+        # A dark eyelid/iris edge can become a continuous sticker-like band at v≈0.
+        # Keep individual roots, but feather the first 3.5% of eye width so the
+        # customer's real lid remains visible under the transferred lashes.
+        root_feather = np.clip((V + 0.005) / 0.05, 0.05, 1.0)
+        a *= root_feather
+        # A lash strand crosses only a few columns. An eyelid line spans most of
+        # the eye horizontally, so suppress only dense rows close to the root.
+        central = (U >= 0) & (U <= 1)
+        central_width = max(1, int(central[0].sum()))
+        row_coverage = ((a > 0.12) & central).sum(axis=1) / central_width
+        dense_root_rows = (row_coverage > 0.52) & (np.abs(vs) < 0.055)
+        a[dense_root_rows, :] *= 0.12
+        # Reflections and coloured iris/makeup pixels are not lash texture. The
+        # earlier chroma rejection handles vivid colours; this rejects bright,
+        # weak-alpha fragments that otherwise shimmer during live tracking.
+        light = _lum(rgb)
+        a *= np.where((light > 105) & (a < 0.72), 0.15, 1.0)
+        # 소프트 거부를 거친 뒤에도 남은 채도 높은 잔여 픽셀을 제거.
+        # 가닥은 채도가 매우 낮아(sat<20) 여기 걸리지 않음. 어두운 픽셀(light≤55)은 보존.
+        post_sat = rgb.max(-1) - rgb.min(-1)
+        a = np.where((post_sat > chroma[0]) & (a > 0.05) & (light > 55), 0, a)
     if which != "root":                                     # 아랫눈꺼풀은 피부 그림자(애교살)가 섞이기 쉬움 → 붉은기 더 강하게 제외
         Lr = _lum(np.clip(rgb, 0, 255)); rb = rgb[..., 0] - rgb[..., 2]
         a = a * np.where(Lr > 35, 1 - np.clip((rb - 25) / 25, 0, 1), 1)
@@ -324,6 +380,17 @@ def rect_sprite(img, eye, which="root", lower_thr=30.0, chroma=(45.0, 30.0)):
     x_in = (0 - u_rng[0]) / (u_rng[1] - u_rng[0]) * nu; x_out = (1 - u_rng[0]) / (u_rng[1] - u_rng[0]) * nu
     y_root = (v_rng[1] - 0) / (v_rng[1] - v_rng[0]) * (nv - 1)
     L = _lum(np.clip(rgb, 0, 255)); dark = L[a >= 0.8]
+    active = a > 0.12
+    central = (U >= 0) & (U <= 1)
+    root_band = active & central & (np.abs(V) < 0.035)
+    root_rows = np.abs(vs) < 0.035
+    root_row_coverage = ((active & central).sum(axis=1) / max(1, int(central[0].sum())))[root_rows]
+    saturated = active & ((rgb.max(-1) - rgb.min(-1)) > chroma[0])
     return {"png": buf.getvalue(), "inner": [x_in, y_root], "outer": [x_out, y_root], "w": w,
             "up": [0, -1] if which == "root" else [0, 1], "ref_lash": float(np.median(dark)) if dark.size else 40.0,
-            "alpha_mean": float(a.mean())}
+            "alpha_mean": float(a.mean()),
+            "quality": {
+                "active_ratio": float(active.mean()),
+                "root_band_ratio": float((root_row_coverage > 0.52).mean()) if root_row_coverage.size else 0.0,
+                "color_leak_ratio": float(saturated.sum() / max(1, active.sum())),
+            }}
