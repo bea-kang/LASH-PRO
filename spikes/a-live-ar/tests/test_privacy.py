@@ -1,0 +1,79 @@
+"""신청자 정보 보호 테스트. 실행: python -m unittest discover -s spikes/a-live-ar/tests"""
+import base64, http.client, json, os, stat, sys, tempfile, threading, unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import server
+
+PW = "test-password-1234"
+
+
+class PrivacyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        server.DATA_DIR = self.tmp.name; server.ADMIN_PASSWORD = PW
+        class Quiet(server.Handler):
+            def log_message(self, *a): pass
+        self.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close); self.addCleanup(self.srv.shutdown)
+
+    def req(self, method, path, body=None, pw=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20)
+        h = dict(headers or {})
+        if pw is not None: h["Authorization"] = "Basic " + base64.b64encode(("me:" + pw).encode()).decode()
+        c.request(method, path, body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode(), h)
+        r = c.getresponse(); data = r.read(); c.close()
+        return r.status, data.decode("utf-8", "replace"), r
+
+    def lead(self, **kw):
+        return self.req("POST", "/api/events", {"event": "main_lead", "page": "main", "sid": "s1", **kw})[0]
+
+    def test_contact_split_from_events(self):
+        self.assertEqual(self.lead(phone="010-0000-1111", email="owner@example.com"), 200)
+        events = open(os.path.join(self.tmp.name, "events.jsonl")).read()
+        for leaked in ("owner@example.com", "010-0000-1111", "_ip", "127.0.0.1"): self.assertNotIn(leaked, events)
+        p = os.path.join(self.tmp.name, "leads.jsonl")
+        self.assertIn("owner@example.com", open(p).read())
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+
+    def test_admin_needs_password(self):
+        self.lead(email="owner@example.com")
+        for path in ("/admin", "/admin/", "/admin?x=1", "/admin/leads.csv", "/analytics", "/analytics?x=1"):
+            for pw in (None, "", "wrong-password-99"):
+                code, body, _ = self.req("GET", path, pw=pw)
+                self.assertEqual(code, 401, path); self.assertNotIn("owner@", body)
+            code, _, r = self.req("GET", path, pw=PW)
+            self.assertEqual(code, 200, path); self.assertEqual(r.getheader("Cache-Control"), "no-store")
+            self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+        self.assertIn("owner@example.com", self.req("GET", "/admin", pw=PW)[1])
+        self.assertIn("owner@example.com", self.req("GET", "/admin/leads.csv", pw=PW)[1])
+
+    def test_locked_without_strong_password_when_deployed(self):
+        for pw in ("", "short"):
+            server.ADMIN_PASSWORD = pw
+            self.assertEqual(self.req("GET", "/admin", pw=pw, headers={"Fly-Client-IP": "1.2.3.4"})[0], 503)
+
+    def test_private_files_not_served(self):
+        for path in ("/runs/events.jsonl", "/runs/leads.jsonl", "/runs/", "/data/designs.json", "/server.py", "/lashcomp.py", "/.env", "/.cert/key.pem",
+                     "/presets/", "/uploads/", "/./runs/events.jsonl", "//server.py", "/presets/../server.py", "/presets/%2e%2e/server.py", "/%2e/server.py", "/presets/..%2fserver.py", "/server.py?x=.png", "/tests/test_privacy.py"):
+            for m in ("GET", "HEAD"): self.assertEqual(self.req(m, path)[0], 404, (m, path))
+
+    def test_public_pages_still_work(self):
+        for path in ("/", "/live.js", "/design.css", "/presets/catalog.json", "/api/designs", "/main?v=a", "/main?v=b", "/business", "/waitlist"):
+            self.assertEqual(self.req("GET", path)[0], 200, path)
+
+    def test_writes_need_password(self):
+        for m, path in (("POST", "/api/designs"), ("POST", "/api/tryon"), ("POST", "/api/feedback"), ("PUT", "/api/designs/1"), ("DELETE", "/api/designs/1")):
+            self.assertEqual(self.req(m, path, {})[0], 401, (m, path))
+
+    def test_bad_input(self):
+        self.assertEqual(self.req("POST", "/api/events", b"[1]")[0], 400)
+        self.assertEqual(self.req("POST", "/api/events", b"nope")[0], 400)
+        self.assertEqual(self.req("POST", "/api/events", b"x" * 20000)[0], 413)
+        self.lead(email="<script>alert(1)</script>", phone="=1+1")
+        self.assertNotIn("<script>alert", self.req("GET", "/admin", pw=PW)[1])
+        self.assertIn("'=1+1", self.req("GET", "/admin/leads.csv", pw=PW)[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

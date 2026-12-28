@@ -4,15 +4,21 @@ Run:  python3 server.py  (port 8787)
 Keys: 같은 폴더의 .env (gitignore됨). OPENAI_API_KEY 하나로 다 됨. GEMINI_API_KEY 는 비교용 선택.
 """
 import base64
+import hmac
+import html as html_lib
 import io
 import json
 import os
+import posixpath
+import re
 import ssl
 import sys
+import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import requests
@@ -53,6 +59,49 @@ ANTHROPIC_VISION_MODEL = os.environ.get("ANTHROPIC_VISION_MODEL", "claude-opus-5
 
 # ---- Design storage (JSON file, persists across restarts) ----
 DESIGNS_FILE = os.path.join(HERE, "data", "designs.json")
+
+# ---- 개인정보 보관 (2026-12-29) ----
+# 연락처는 leads.jsonl, 행동 기록은 events.jsonl 로 분리. 둘 다 웹으로 직접 못 받고 관리자 비밀번호가 있어야 본다.
+# 배포 서버에서는 DATA_DIR 를 영구 볼륨(예: /data)으로 지정할 것. 아니면 재배포 때 사라진다.
+DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(HERE, "runs")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+ADMIN_MIN_LEN = 12
+MAX_EVENT_BYTES = 16 * 1024
+_data_lock = threading.Lock()
+# 웹에 공개하는 정적 파일은 이 목록뿐 (소스, runs/, data/, .env 등은 전부 404)
+PUBLIC_FILES = {"/", "/index.html", "/live.js", "/design.css", "/presets/catalog.json"}
+PUBLIC_IMAGES = re.compile(r"^/(presets|presets/baked|uploads)/[A-Za-z0-9_-][A-Za-z0-9._-]*\.(png|jpe?g|webp)$")
+
+
+def append_private(name, row):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    with _data_lock:
+        fd = os.open(os.path.join(DATA_DIR, name), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as f:
+            f.write(line)
+
+
+def read_private(name):
+    rows = []
+    try:
+        with open(os.path.join(DATA_DIR, name), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def load_leads():
+    """신청자 목록, 최신순. 분리 전 events.jsonl 에 섞여 있던 연락처도 함께 읽는다."""
+    rows = read_private("leads.jsonl") + [e for e in read_private("events.jsonl") if e.get("phone") or e.get("email")]
+    return sorted(rows, key=lambda r: str(r.get("ts", "")), reverse=True)
 
 
 def load_designs():
@@ -578,7 +627,14 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
+    _private = False
+
     def end_headers(self):
+        if self._private:
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            return super().end_headers()
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -596,7 +652,95 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_head(self):
+        """정적 파일은 허용 목록만 (GET, HEAD 공통)."""
+        path = posixpath.normpath(urllib.parse.unquote(urllib.parse.urlsplit(self.path).path))
+        if path not in PUBLIC_FILES and not PUBLIC_IMAGES.match(path):
+            self.send_error(404)
+            return None
+        self.path = path
+        return super().send_head()
+
+    def _admin_ok(self):
+        """관리자 비밀번호(Basic 인증) 확인. 실패하면 응답까지 보내고 False.
+        비밀번호가 없으면 이 컴퓨터에서 직접 연 경우(로컬 개발)만 허용하고, 배포 서버에서는 잠근다."""
+        if not ADMIN_PASSWORD:
+            proxied = any(self.headers.get(h) for h in ("Fly-Client-IP", "X-Forwarded-For", "Forwarded"))
+            if self.client_address[0] in ("127.0.0.1", "::1") and not proxied:
+                return True
+        if len(ADMIN_PASSWORD) < ADMIN_MIN_LEN:
+            self._json(503, {"error": "관리자 기능이 잠겨 있어요. ADMIN_PASSWORD 를 12자 이상으로 설정하세요."})
+            return False
+        kind, _, token = self.headers.get("Authorization", "").partition(" ")
+        if kind.lower() == "basic":
+            try:
+                given = base64.b64decode(token, validate=True).partition(b":")[2]
+            except ValueError:
+                given = b""
+            if hmac.compare_digest(given, ADMIN_PASSWORD.encode("utf-8")):
+                return True
+            time.sleep(1)   # 무차별 대입 늦추기
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="LASH PRO admin", charset="UTF-8"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    def _save_event(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if not 0 < n <= MAX_EVENT_BYTES:
+                return self._json(413, {"error": "invalid size"})
+            evt = json.loads(self.rfile.read(n))
+            if not isinstance(evt, dict):
+                raise ValueError("object required")
+        except ValueError:
+            return self._json(400, {"error": "invalid event"})
+        contact = {k: str(evt.pop(k) or "").strip()[:200] for k in ("phone", "email") if k in evt}
+        try:
+            if any(contact.values()):
+                lead = {k: str(evt.get(k) or "")[:100] for k in ("event", "page", "variant", "lang", "from")}
+                append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact})
+            append_private("events.jsonl", evt)      # 연락처와 IP 는 넣지 않는다
+        except OSError as e:
+            sys.stderr.write("event save: ERR %s\n" % e)
+            return self._json(500, {"error": "save failed"})
+        return self._json(200, {"ok": True})
+
+    def _leads(self):
+        cols = [("ts", "신청 시각(UTC)"), ("phone", "전화번호"), ("email", "이메일"), ("page", "페이지"), ("variant", "시안"), ("lang", "언어"), ("from", "유입")]
+        leads = load_leads()
+        esc = lambda v: html_lib.escape(str(v or ""))
+        head = "".join(f"<th>{esc(t)}</th>" for _, t in cols)
+        body = "".join("<tr>" + "".join(f"<td>{esc(r.get(k))}</td>" for k, _ in cols) + "</tr>" for r in leads)
+        return self._send_html(f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>LASH PRO 신청자</title>
+<style>body{{font-family:-apple-system,system-ui,sans-serif;margin:0 auto;padding:24px 16px;max-width:960px;background:#f4f4f2;color:#0d0e0f}}h1{{font-size:22px;margin:0 0 4px}}p{{color:#5c5f5a;font-size:14px}}a{{color:#357000}}div{{overflow-x:auto;background:#fff;border:1px solid #d7d9d2}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid #e6e7e2;white-space:nowrap}}</style></head><body>
+<h1>신청자 {len(leads)}명</h1><p><a href="/admin/leads.csv">CSV 내려받기</a> · <a href="/analytics">방문 통계</a></p>
+<div><table><tr>{head}</tr>{body or '<tr><td colspan="7">아직 신청이 없어요.</td></tr>'}</table></div></body></html>""")
+
+    def _leads_csv(self):
+        import csv
+        cols = ["ts", "phone", "email", "page", "variant", "lang", "from"]
+        safe = lambda v: "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v   # 엑셀 수식 실행 방지
+        out = io.StringIO(); w = csv.writer(out); w.writerow(cols)
+        for r in load_leads():
+            w.writerow([safe(str(r.get(k) or "")) for k in cols])
+        body = out.getvalue().encode("utf-8-sig")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", 'attachment; filename="lash-pro-leads.csv"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        route = urllib.parse.urlsplit(self.path).path.rstrip("/")
+        if route in ("/admin", "/admin/leads.csv", "/analytics"):
+            self._private = True
+            if not self._admin_ok():
+                return
+            return {"/admin": self._leads, "/admin/leads.csv": self._leads_csv, "/analytics": self._analytics}[route]()
         if self.path.startswith("/api/designs"):
             from urllib.parse import urlparse, parse_qs
             qs = parse_qs(urlparse(self.path).query)
@@ -605,8 +749,6 @@ class Handler(SimpleHTTPRequestHandler):
             if shop:
                 designs = [d for d in designs if d.get("shop_id") == shop]
             return self._json(200, [design_out(d) for d in designs])
-        if self.path == "/analytics":
-            return self._analytics()
         if self.path.startswith("/waitlist"):
             return self._waitlist("consumer")
         if self.path.startswith("/main"):
@@ -638,17 +780,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/events":
-            n = int(self.headers.get("Content-Length", 0))
-            try:
-                evt = json.loads(self.rfile.read(n))
-                evt["_ip"] = self.client_address[0]
-                events_dir = os.path.join(HERE, "runs")
-                os.makedirs(events_dir, exist_ok=True)
-                with open(os.path.join(events_dir, "events.jsonl"), "a") as f:
-                    f.write(json.dumps(evt, ensure_ascii=False) + "\n")
-                return self._json(200, {"ok": True})
-            except Exception as e:
-                return self._json(400, {"error": str(e)})
+            return self._save_event()
+        # 사진을 저장하거나 디자인을 바꾸는 요청은 관리자만
+        if self.path in ("/api/designs", "/api/tryon", "/api/feedback") and not self._admin_ok():
+            return
         if self.path == "/api/designs":
             return self._create_design()
         if self.path == "/api/tryon":
@@ -1739,17 +1874,7 @@ function submitGate(e){{e.preventDefault();var f=e.target;var phone=f.phone.valu
         """Server-rendered analytics dashboard: funnel, sources, recent sessions, design popularity."""
         from collections import defaultdict
         from datetime import datetime, timezone
-        events_path = os.path.join(HERE, "runs", "events.jsonl")
-        events = []
-        if os.path.exists(events_path):
-            with open(events_path) as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        try:
-                            events.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            pass
+        events = read_private("events.jsonl")
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -1854,6 +1979,7 @@ h1{{font-size:20px;margin:0 0 4px}}h2{{font-size:15px;margin:20px 0 8px;color:#7
 table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}th{{color:#786b71;font-size:11px;text-transform:uppercase}}
 </style></head><body>
 <h1>Lash Pro Analytics</h1>
+<p style="font-size:13px"><a href="/admin">신청자 목록</a></p>
 <p style="color:#786b71;font-size:12px;margin:0">Auto-refresh 30s &middot; {esc(today)} &middot; {len(events)} events</p>
 
 <div class="card">
@@ -2024,6 +2150,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:lef
             return self._json(500, {"error": str(e)})
 
     def do_PUT(self):
+        if not self._admin_ok():
+            return
         if self.path.startswith("/api/designs/"):
             design_id = self.path[len("/api/designs/"):]
             n = int(self.headers.get("Content-Length", 0))
@@ -2044,6 +2172,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:lef
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
+        if not self._admin_ok():
+            return
         if self.path.startswith("/api/designs/"):
             design_id = self.path[len("/api/designs/"):]
             designs = load_designs()
@@ -2078,4 +2208,6 @@ if __name__ == "__main__":
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     print(f"vision/json: {VISION_PROVIDER} ({ANTHROPIC_VISION_MODEL if VISION_PROVIDER == 'anthropic' else OPENAI_VISION_MODEL})", flush=True)
     print(f"spike A/B on {'https' if https else 'http'}://localhost:{port}  (openai key: {'yes' if os.environ.get('OPENAI_API_KEY') else 'NO'} [vision {OPENAI_VISION_MODEL}, points {OPENAI_POINTS_MODEL}/{OPENAI_POINTS_EFFORT}], gemini: {'yes' if os.environ.get('GEMINI_API_KEY') else 'NO'} [{GEMINI_IMAGE_MODEL}], openai: {'yes' if os.environ.get('OPENAI_API_KEY') else 'NO'} [{OPENAI_IMAGE_MODEL}])", flush=True)
+    if len(ADMIN_PASSWORD) < ADMIN_MIN_LEN:
+        print("ADMIN_PASSWORD 없음(또는 12자 미만): 신청자 목록과 통계는 배포 서버에서 잠깁니다", flush=True)
     srv.serve_forever()
