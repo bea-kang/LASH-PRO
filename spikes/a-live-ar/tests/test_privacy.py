@@ -76,12 +76,16 @@ class PrivacyTest(unittest.TestCase):
 
     def test_language_order(self):
         def lang(path, **h):
-            return re.search(r'<html lang="(\w+)"', self.req("GET", path, headers={k.replace("_", "-"): v for k, v in h.items()})[1]).group(1)
+            return re.search(r'<html lang="([\w-]+)"', self.req("GET", path, headers={k.replace("_", "-"): v for k, v in h.items()})[1]).group(1)
         for path in ("/", "/main", "/business", "/waitlist", "/privacy"):
             self.assertEqual(lang(path), "ko", path)
             self.assertEqual(lang(path, Accept_Language="ko-KR,ko;q=0.9,en;q=0.8"), "ko", path)
             self.assertEqual(lang(path, Accept_Language="en-CA,en;q=0.9,ko;q=0.5"), "en", path)
-            self.assertEqual(lang(path, Accept_Language="ja"), "en", path)
+            self.assertEqual(lang(path, Accept_Language="fr"), "en", path)
+            self.assertEqual(lang(path, Accept_Language="ja,en;q=0.8"), "ja", path)
+            self.assertEqual(lang(path, Accept_Language="zh-TW,zh;q=0.9,en;q=0.8"), "zh-TW", path)
+            self.assertEqual(lang(path, Accept_Language="ko", Cookie="lp_lang=zh-TW"), "zh-TW", path)
+            self.assertEqual(lang(path + "?lang=xx", Accept_Language="ja"), "ja", path)
             self.assertEqual(lang(path, Accept_Language="en-US", Cookie="lp_lang=ko"), "ko", path)
             self.assertEqual(lang(path + "?lang=en", Accept_Language="ko", Cookie="lp_lang=ko"), "en", path)
         self.assertIn("lp_lang=en", self.req("GET", "/main?lang=en")[2].getheader("Set-Cookie"))

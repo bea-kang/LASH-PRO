@@ -182,10 +182,15 @@ class ShopTest(Base):
         for sid in ("s1", "s1", "s2"): ev("page_open", sid)
         ev("live_design", "s1", style="d" + d["id"]); ev("booking_click", "s1", style="d" + d["id"]); ev("live_design", "s2", style="dffffffffffffffff"); ev("page_open", "s3", shop="nope")
         s = self.api("GET", "/api/studio/stats?days=7", ck=a)[1]
-        self.assertEqual(s["total"], {"visit": 2, "tryon": 1, "save": 0, "booking": 1}); self.assertEqual(s["designs"][0]["booking"], 1); self.assertEqual(len(s["daily"]), 7)
+        self.assertEqual(s["total"], {"visit": 2, "tryon": 1, "more": 0, "booking": 1}); self.assertEqual(s["designs"][0]["booking"], 1); self.assertEqual(len(s["daily"]), 7)
         self.assertEqual(self.api("GET", "/api/studio/stats", ck=b)[1]["total"]["visit"], 0)
         g = s["guests"]; self.assertEqual([(x["stage"], x["design"]) for x in g], [("booking", d["name"])]); self.assertNotIn("s1", json.dumps(g))   # 가장 멀리 간 행동 하나, 원래 식별자는 숨김
         self.assertEqual(self.api("GET", "/api/studio/stats", ck=b)[1]["guests"], [])
+        d2 = self.design(a)                                                   # 디자인을 2개 이상 체험한 고객
+        for x in (d, d2, d2): ev("live_design", "s4", style="d" + x["id"])
+        ev("live_design", "s5", style="d" + d["id"]); ev("result_save", "s5", style="d" + d["id"])
+        s = self.api("GET", "/api/studio/stats?days=7", ck=a)[1]
+        self.assertEqual((s["total"]["tryon"], s["total"]["more"]), (3, 1)); self.assertEqual(sorted(x["stage"] for x in s["guests"]), ["booking", "more", "tryon"])
 
     def test_studio_uses_original_dashboard_style(self):
         html = self.req("GET", "/studio")[1]; html = html.decode() if isinstance(html, bytes) else html

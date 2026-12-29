@@ -24,6 +24,7 @@ import urllib.request
 import requests
 import lashcomp
 import shop
+import i18n
 from PIL import Image
 
 sys.path.insert(0, os.path.join(HERE, "..", "eval")) if False else None
@@ -97,7 +98,7 @@ window._src=(function(){
 </script>"""
 DEV_BANNER = '<div style="position:fixed;left:8px;bottom:8px;z-index:9999;background:#b3261e;color:#fff;font:700 11px sans-serif;padding:4px 8px;pointer-events:none">TEST</div>'
 AUTH_FAIL_DELAY = 1.0   # 무차별 대입 늦추기 (초)
-PRIVACY_VERSION = "2026-12-29b"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
+PRIVACY_VERSION = "2026-12-29c"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
 LEAD_KEEP_DAYS = 183     # 신청자 연락처 보관 기간. 지나면 자동 삭제
 _data_lock = threading.Lock()
 # 웹에 공개하는 정적 파일은 이 목록뿐 (소스, runs/, data/, .env 등은 전부 404)
@@ -110,6 +111,7 @@ CONSENT = {
            "err": "저장하지 못했어요. 입력한 내용을 확인하고 다시 시도해 주세요."},
     "en": {"label": '(Required) I agree to the <a href="/privacy?lang=en" target="_blank" rel="noopener">collection and use of my contact details</a> for launch updates. Deleted after 6 months.',
            "err": "We couldn't save this. Please check your details and try again."},
+    **i18n.CONSENT,
 }
 CONSENT_CSS = """
 label.consent{display:flex;align-items:flex-start;gap:8px;margin:4px 0 14px;text-align:left;font-size:12px;line-height:1.55;color:#60645d;cursor:pointer}
@@ -620,13 +622,13 @@ class Handler(shop.StudioMixin, SimpleHTTPRequestHandler):
         return super().send_head()
 
     def _pick_lang(self, qs=None):
-        """주소의 lang > 전에 고른 언어(쿠키) > 브라우저 언어. 한국어가 아니면 영어. 정보가 없으면 한국어."""
+        """주소의 lang > 전에 고른 언어(쿠키) > 브라우저 언어. 지원하지 않는 언어는 영어. 정보가 없으면 한국어."""
         qs = qs if qs is not None else urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        want = qs.get("lang", [""])[0]
-        if want in ("ko", "en"):
+        want = i18n.from_param(qs.get("lang", [""])[0])
+        if want:
             self._set_lang = want
             return want
-        m = re.search(r"(?:^|;\s*)lp_lang=(ko|en)\b", self.headers.get("Cookie", ""))
+        m = i18n.COOKIE.search(self.headers.get("Cookie", ""))
         if m:
             return m.group(1)
         best, best_q = "ko", 0.0
@@ -637,7 +639,7 @@ class Handler(shop.StudioMixin, SimpleHTTPRequestHandler):
             except ValueError:
                 q = 0.0
             if tag and tag != "*" and q > best_q:
-                best, best_q = ("ko" if tag.lower().split("-")[0] == "ko" else "en"), q
+                best, best_q = i18n.from_browser(tag), q
         return best
 
     def _admin_ok(self):
@@ -721,14 +723,13 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
 
     def _app_page(self, data):
         with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
-            html = f.read()
-        if self._pick_lang() == "en":
-            html = html.replace('<html lang="ko"', '<html lang="en"', 1).replace("let lang='ko'", "let lang='en'", 1)
+            html = i18n.add_buttons(f.read())
+        lang = self._pick_lang()
+        html = html.replace('<html lang="ko"', f'<html lang="{lang}"', 1).replace("let lang='ko'", f"let lang='{lang}'", 1)
+        html = html.replace("<head>", "<head><script>window.LASH_I18N=" + shop.in_script({"app": i18n.APP, "live": i18n.LIVE}) + "</script>", 1)
         if data:
             esc = html_lib.escape
-            en = self._pick_lang() == "en"
-            title = f'{data["name"]} · ' + ("Live lash try-on" if en else "속눈썹 라이브 체험")
-            desc = "Try our lash designs on your own eyes before you book." if en else "예약 전에 내 눈에서 먼저 확인해 보세요."
+            title, desc = f'{data["name"]} · ' + i18n.PAGE[lang]["title"], i18n.PAGE[lang]["desc"]
             meta = f'<title>{esc(title)}</title><meta name="description" content="{desc}"><meta property="og:title" content="{esc(title)}"><meta property="og:description" content="{desc}">'
             if data["designs"]:
                 meta += f'<meta property="og:image" content="{esc(self._base_url() + data["designs"][0]["image_url"])}">'
@@ -748,17 +749,19 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
             return self.end_headers()
         if r:
             return self._app_page(r[1])
-        en = self._pick_lang() == "en"
-        t, p, b = (("We can't find this studio", "The link may have changed. Check it again with your studio.", "Try the sample designs") if en else
-                   ("샵을 찾을 수 없어요", "주소가 바뀌었을 수 있어요. 샵에 링크를 다시 확인해 주세요.", "샘플 디자인으로 체험하기"))
-        return self._send_html(f"""<!doctype html><html lang="{'en' if en else 'ko'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>LASH PRO</title>
+        lang = self._pick_lang()
+        t, p, b = i18n.PAGE[lang]["gone"]
+        return self._send_html(f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>LASH PRO</title>
 <style>body{{font-family:Pretendard,-apple-system,system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-content:center;padding:24px;background:#f4f4f2;color:#0d0e0f;text-align:center}}h1{{font-size:26px;margin:0 0 8px}}p{{color:#60645d;margin:0 0 24px}}a{{background:#0d0e0f;color:#fff;padding:16px 24px;text-decoration:none;font-weight:600}}</style></head><body><h1>{t}</h1><p>{p}</p><a href="/">{b}</a></body></html>""", 404)
 
     def _privacy(self):
         """신청 폼의 개인정보 안내. 내용을 바꾸면 PRIVACY_VERSION 도 바꿀 것."""
-        en = self._pick_lang() == "en"
+        lang = self._pick_lang()
         insta = '<a href="https://instagram.com/lash_tryon_app" target="_blank" rel="noopener">@lash_tryon_app</a>'
-        if en:
+        if lang in i18n.PRIVACY:
+            title, rows = i18n.PRIVACY[lang]
+            rows = [(k, v.replace("{insta}", insta)) for k, v in rows]
+        elif lang == "en":
             title, rows = "Privacy notice", [
                 ("What we collect", "Email address, and phone number where the form asks for it. We also save the time you signed up, the page and language you used, and how you arrived."),
                 ("Why", "To tell you about the LASH PRO launch and early customer offers."),
@@ -781,7 +784,7 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
                 ("동의를 거부할 권리", "동의하지 않아도 돼요. 다만 출시 안내를 보내드릴 수 없습니다."),
                 ("문의", "열람·수정·삭제를 원하면 인스타그램 " + insta + " 로 메시지를 보내주세요.")]
         body = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
-        return self._send_html(f"""<!doctype html><html lang="{'en' if en else 'ko'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LASH PRO · {title}</title>
+        return self._send_html(f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LASH PRO · {title}</title>
 <style>body{{font-family:Pretendard,-apple-system,system-ui,sans-serif;margin:0 auto;padding:32px 20px 64px;max-width:640px;background:#f4f4f2;color:#0d0e0f;line-height:1.65}}h1{{font-size:24px;margin:0 0 4px}}small{{color:#60645d}}dt{{font-weight:700;margin-top:22px}}dd{{margin:4px 0 0;color:#3c3f3a}}a{{color:#356f00}}</style></head><body>
 <h1>{title}</h1><small>LASH PRO · {PRIVACY_VERSION}</small><dl>{body}</dl></body></html>""")
 
@@ -911,7 +914,7 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
 
     def _send_html(self, html, status=200):
         if not self._private:
-            html = html.replace("<head>", "<head>" + SOURCE_JS, 1)
+            html = html.replace("<head>", "<head>" + SOURCE_JS, 1).replace("</head>", i18n.CSS + "</head>", 1)
             if APP_ENV == "dev":
                 html = html.replace("</body>", DEV_BANNER + "</body>", 1)
         body = html.encode()
@@ -931,15 +934,11 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
         qs = parse_qs(urlparse(self.path).query)
         lang = self._pick_lang(qs)
         frm = re.sub(r"[^A-Za-z0-9_.-]", "", qs.get("from", ["direct"])[0])[:40] or "direct"
-        if lang not in ("ko", "en"):
-            lang = "ko"
 
         INSTA_PROFILE = "https://instagram.com/lash_tryon_app"  # TODO: 실제 계정으로 교체
         INSTA_DM = "https://ig.me/m/lash_tryon_app"             # TODO: 실제 계정으로 교체
         APP_URL = "/"
         slug = "waitlist" if page == "consumer" else "business"
-        ko_on = "on" if lang == "ko" else ""
-        en_on = "on" if lang == "en" else ""
 
         C = {
             "consumer": {
@@ -958,7 +957,7 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
                 },
                 "en": {
                     "title": "See it on your eyes\nbefore you book.",
-                    "sub": "Just open your camera — try lash designs on in real time.",
+                    "sub": "Open your camera and try lash designs on in real time.",
                     "how": "How it works",
                     "s1": "Open your camera", "s2": "Pick a lash design", "s3": "See it live on your eyes",
                     "phone_title": "See it on your eyes<br>before you book.",
@@ -986,13 +985,13 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
                     "foot": "속눈썹 샵 전용",
                 },
                 "en": {
-                    "title": "Your salon's own link —\ncustomers <em>try designs live</em>\nand book instantly",
+                    "title": "Your salon's own link:\ncustomers <em>try designs live</em>\nand book instantly",
                     "b1": "Solo studio owners: minimize consultation time and focus on your craft.",
                     "b2": "Easy try-on experience that quickly boosts your booking conversion rate.",
                     "cta": "View demo site",
                     "cta2": "Get launch updates",
                     "lead_h": "We'll reach out when it's ready",
-                    "lead_p": "Leave your studio number and email — we'll send you a free 30-day demo as one of our first partners.",
+                    "lead_p": "Leave your studio number and email. We'll send you a free 30-day demo as one of our first partners.",
                     "lead_phone": "Studio phone number",
                     "lead_email": "Email",
                     "lead_btn": "Get notified",
@@ -1001,7 +1000,8 @@ api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s 
                 },
             },
         }
-        t = C[page][lang]
+        t = {**C[page], **i18n.WAITLIST[page]}[lang]
+        lang_links = "".join(f'<a href="/{slug}?lang={k}&from={frm}" class="{"on" if k == lang else ""}">{v}</a>' for k, v in i18n.LABELS.items())
         cta_url = INSTA_PROFILE if page == "consumer" else INSTA_DM
         cta_action = "follow" if page == "consumer" else "dm"
 
@@ -1017,6 +1017,7 @@ a{color:inherit;text-decoration:none}button,a{transition:background-color .15s,c
 .logo::after{content:'\u00AE';font:12px var(--mono);vertical-align:top;margin-left:3px}
 .lang{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .lang a{padding:8px 12px;font:12px var(--mono);color:var(--muted)}
+@media(max-width:300px){.lang{flex:none}.lang a{padding:8px 4px}html:lang(ja) h1,html:lang(zh-TW) h1{font-size:25px!important}}
 .lang a.on{background:rgba(227,230,222,.6);color:var(--ink)}
 .wrap{max-width:520px;margin:0 auto;padding:40px 20px 60px}
 .head h1{font:800 clamp(32px,7vw,44px)/1.12 var(--display);letter-spacing:-.055em;margin:0}
@@ -1121,7 +1122,7 @@ f'<p class="foot">{t["foot"]}</p>')
 <title>Lash Pro{"" if page == "consumer" else " for Studios"}</title>
 <style>{css}{CONSENT_CSS}</style></head><body>
 <nav class="top"><a href="/business?lang={lang}" class="logo">LASH PRO</a>
-<div class="lang"><a href="/{slug}?lang=ko&from={frm}" class="{ko_on}">KO</a><a href="/{slug}?lang=en&from={frm}" class="{en_on}">EN</a></div></nav>
+<div class="lang">{lang_links}</div></nav>
 <div class="wrap">{body}</div>
 <script>
 var _p="{page}",_f="{frm}",_l="{lang}";
@@ -1234,7 +1235,8 @@ var gateText={
   en:{h:'First customers get it free',p:'Leave your email and get free access\\nas soon as we launch.',phone:'Studio phone number',email:'Email',btn:'Join as a founding customer',ok:"You're in! We'll reach out first when we launch.",insta:'Follow on Instagram for updates',exitH:"We'll let you know first",exitSub:'Leave your email or follow us on Instagram.',exitEmail:'Email',exitBtn:'Notify me',exitInsta:'Follow on Instagram',exitOk:"You're in!"}
 };
 var consentText=__CONSENT__;
-function getLang(){return document.documentElement.lang==='en'?'en':'ko'}
+Object.assign(gateText,__GATE__);
+function getLang(){var l=document.documentElement.lang;return gateText[l]?l:'en'}
 __LEAD_JS__function paintGate(){
   var t=gateText[getLang()];
   document.getElementById('gateH').textContent=t.h;
@@ -1300,7 +1302,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
 </script>
 """
 
-        gate_html = gate_html.replace("__CONSENT__", json.dumps(CONSENT, ensure_ascii=False)).replace("__LEAD_JS__", LEAD_JS)
+        gate_html = gate_html.replace("__GATE__", json.dumps(i18n.GATE, ensure_ascii=False)).replace("__CONSENT__", json.dumps(CONSENT, ensure_ascii=False)).replace("__LEAD_JS__", LEAD_JS)
 
         # Assemble: inject modern.css + gate CSS before </head>, gate HTML before </body>
         html = base_html.replace("</head>", modern_block + gate_css + "</head>")
@@ -1309,6 +1311,8 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         # Inline canada.js instead of external reference
         html = html.replace('<script defer src="canada.js"></script>',
                            f"<script defer>\n{canada_js}\n</script>")
+        # 추가 언어 문구와 버튼
+        html = i18n.add_buttons(html).replace("let lang='ko',page", "Object.assign(text," + shop.in_script(i18n.BUSINESS) + ");let lang='ko',page", 1)
         # Remove external modern.css link (already inlined above)
         html = html.replace('<link rel="stylesheet" href="modern.css">', '')
 
@@ -1322,8 +1326,6 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         qs = parse_qs(urlparse(self.path).query)
         lang = self._pick_lang(qs)
         dev = qs.get("dev", ["0"])[0] == "1"
-        if lang not in ("ko", "en"):
-            lang = "ko"
 
         html = self._load_biz_html()
         if dev:
@@ -1331,9 +1333,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
             gate_start = html.find('<!-- Scroll gate -->')
             if gate_start > 0:
                 html = html[:gate_start] + '</body></html>'
-        if lang == "en":
-            html = html.replace('lang="ko"', 'lang="en"', 1)
-            html = html.replace("let lang='ko'", "let lang='en'", 1)
+        html = html.replace('lang="ko"', f'lang="{lang}"', 1).replace("let lang='ko'", f"let lang='{lang}'", 1)
         return self._send_html(html)
 
     def _main(self):
@@ -1343,8 +1343,6 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
         qs = parse_qs(urlparse(self.path).query)
         lang = self._pick_lang(qs)
         variant = qs.get("v", ["a"])[0]
-        if lang not in ("ko", "en"):
-            lang = "ko"
         if variant not in ("a", "b"):
             variant = "a"
 
@@ -1354,12 +1352,12 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
             "title": "속눈썹 AR 체험으로 예약을 늘리세요",
             "hero_h": "고객이 직접 체험하고<br>바로 예약하는 시대",
             "hero_sub": "속눈썹 AR 체험 링크 하나로, 상담 시간은 줄이고 예약은 늘리세요.",
-            "b1": "상담 시간 50% 감소",
-            "b1_d": "고객이 미리 체험하고 오니까 상담이 절반으로 줄어요.",
-            "b2": "예약 전 이탈 50% 감소",
-            "b2_d": "직접 입혀보고 결정하니까 이탈이 반으로 줍니다.",
-            "b3": "시술 후 불만 제로",
-            "b3_d": "\u201c생각한 거랑 다르다\u201d \u2014 이제 없습니다.",
+            "b1": "상담 시간 단축",
+            "b1_d": "고객이 미리 체험하고 와서 상담이 빨라져요.",
+            "b2": "예약 전 이탈률 감소",
+            "b2_d": "직접 디자인을 고객이 체험할 수 있어서 이탈률이 줄어요.",
+            "b3": "시술 만족도 상승",
+            "b3_d": "어울리는 디자인을 미리 보고 골라서 결과에 더 만족해요.",
             "how_h": "이렇게 사용해요",
             "s1": "디자인 등록",
             "s1_d": "시술 사진을 올리면 AI가 AR 디자인으로 변환합니다.",
@@ -1386,23 +1384,23 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
             "float_cta": "무료로 시작하기",
             "app_preview": "고객이 보는 화면",
             "owner_feats": "사장님이 설정하는 것",
-            "hero_h_b": "상담 시간 · 이탈률<br>둘 다 50% 감소",
+            "hero_h_b": "상담 시간도, 이탈률도<br>줄이세요",
             "hero_sub_b": "고객이 내 디자인을 라이브로 체험하고 예약해요.",
             "hero_cta_b": "30일 무료 체험",
           },
           "en": {
             "title": "Boost bookings with AR lash try-on",
             "hero_h": "Customers try first,<br>then book instantly",
-            "hero_sub": "One AR try-on link \u2014 cut consultation time and boost bookings.",
-            "b1": "Consultation time cut 50%",
-            "b1_d": "Customers arrive prepared \u2014 consultations drop by half.",
-            "b2": "Pre-booking drop-off down 50%",
-            "b2_d": "They try it on, decide, and book \u2014 half the hesitation gone.",
-            "b3": "Zero post-service complaints",
-            "b3_d": "\u201cNot what I expected\u201d \u2014 gone for good.",
+            "hero_sub": "Cut consultation time and boost bookings with one AR try-on link.",
+            "b1": "Shorter consultations",
+            "b1_d": "Clients arrive having already tried the designs, so consultations go faster.",
+            "b2": "Fewer drop-offs before booking",
+            "b2_d": "Clients can try the designs themselves, so fewer drop off.",
+            "b3": "Happier clients after the appointment",
+            "b3_d": "Clients see what suits them before choosing, so they love the result.",
             "how_h": "How it works",
             "s1": "Upload designs",
-            "s1_d": "Upload a service photo \u2014 AI converts it into an AR design.",
+            "s1_d": "Upload a service photo and AI converts it into an AR design.",
             "s2": "Share the link",
             "s2_d": "Add the try-on link to Instagram, KakaoTalk, or your booking page.",
             "s3": "Customers try \u2192 book",
@@ -1426,10 +1424,11 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
             "float_cta": "Start for free",
             "app_preview": "What customers see",
             "owner_feats": "What you set up",
-            "hero_h_b": "Consultation &amp; drop-off<br>both down 50%",
+            "hero_h_b": "Shorter consultations.<br>Fewer drop-offs.",
             "hero_sub_b": "Customers try your designs live and book.",
             "hero_cta_b": "Free for 30 days",
           },
+          **i18n.MAIN,
         }[lang]
 
         # --- Extract parts from business dashboard HTML ---
@@ -1440,8 +1439,7 @@ new MutationObserver(paintGate).observe(document.documentElement,{attributes:tru
 
         # Dashboard body: from <div class="app"> to just before <!-- Scroll gate -->
         dash_body = biz[biz.index('<div class="app">'):biz.index('<!-- Scroll gate -->')]
-        if lang == "en":
-            dash_body = dash_body.replace("let lang='ko'", "let lang='en'", 1)
+        dash_body = dash_body.replace("let lang='ko'", f"let lang='{lang}'", 1)
 
         # Gate + exit modal + gate JS
         gate = biz[biz.index('<!-- Scroll gate -->'):biz.index('</body>')]
@@ -1624,14 +1622,12 @@ document.querySelectorAll('a[href*="instagram"]').forEach(function(a){a.addEvent
 </script>""".replace("__V__", variant).replace("__L__", lang)
 
         # --- Landing HTML (variant-branched) ---
-        ko_on = "on" if lang == "ko" else ""
-        en_on = "on" if lang == "en" else ""
 
+        lang_btns = "\n".join(f'<button data-mlang="{k}" class="{"on" if k == lang else ""}">{v}</button>' for k, v in i18n.LABELS.items())
         nav_html = f"""<div class="landing-nav">
 <a href="/business?lang={lang}" class="ln-logo">LASH PRO</a>
 <div class="ln-lang">
-<button data-mlang="ko" class="{ko_on}">KO</button>
-<button data-mlang="en" class="{en_on}">EN</button>
+{lang_btns}
 </div>
 </div>"""
 
@@ -1750,7 +1746,7 @@ document.addEventListener('click',function(e){
         # --- Assemble full page ---
         html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Lash Pro \u2014 {T["title"]}</title>
+<title>Lash Pro | {T["title"]}</title>
 {ga4_js}
 {biz_styles}
 {landing_css}
@@ -1772,8 +1768,6 @@ document.addEventListener('click',function(e){
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
         lang = self._pick_lang(qs)
-        if lang not in ("ko", "en"):
-            lang = "ko"
 
         t = {
             "ko": {
@@ -1807,9 +1801,9 @@ document.addEventListener('click',function(e){
             },
             "en": {
                 "h1": "Customers try first,\nthen book",
-                "sub": "One AR try-on link — bookings happen without lengthy consultations.",
+                "sub": "One AR try-on link brings in bookings without lengthy consultations.",
                 "what_h": "What is this?",
-                "what_p": "Send your salon's try-on link to clients. They preview lash designs on camera and book their favorite — instantly.",
+                "what_p": "Send your salon's try-on link to clients. They preview lash designs on camera and book their favorite instantly.",
                 "flow_h": "Customer journey",
                 "f1": "Salon sends try-on link",
                 "f2": "Customer tries designs on camera",
@@ -1828,7 +1822,7 @@ document.addEventListener('click',function(e){
                 "dash_row3": "Cat Eye", "dash_v3": "25 try-ons", "dash_b3": "7 bookings",
                 "dash_row4": "Dolly Full", "dash_v4": "18 try-ons", "dash_b4": "4 bookings",
                 "gate_h": "We're still building",
-                "gate_p": "Leave your contact info — we'll give you a free trial\nas one of our first partners, plus launch updates.",
+                "gate_p": "Leave your contact info. We'll give you a free trial\nas one of our first partners, plus launch updates.",
                 "gate_phone": "Studio phone number",
                 "gate_email": "Email",
                 "gate_btn": "Get free trial",
@@ -1838,7 +1832,7 @@ document.addEventListener('click',function(e){
 
         html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Lash Pro — Demo</title>
+<title>Lash Pro | Demo</title>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;900&family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
 @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css');

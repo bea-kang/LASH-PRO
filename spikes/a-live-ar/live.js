@@ -38,19 +38,20 @@ const VOL = { natural: [40, 1], volume: [42, 2], mega: [44, 3] };
 
 // ---- i18n (local to module, synced with document lang) ----
 const L = {
-  ko: { noFace: '얼굴을 찾고 있어요...', loading: '얼굴 인식을 준비하고 있어요...', sampleBook: '샘플 체험이라 예약은 연결되지 않아요', saveFail: '저장하지 못했어요. 화면을 캡처해 주세요',
+  ko: { noFace: '얼굴을 찾고 있어요...', loading: '얼굴 인식을 준비하고 있어요...', sampleBook: '샘플 체험이라 예약은 연결되지 않아요',
     deniedT: '카메라 허용이 필요해요', deniedP: '주소창의 카메라 설정에서 허용으로 바꾼 뒤 다시 시도해 주세요. 영상은 이 기기 안에서만 처리돼요.',
     inappT: '이 앱 안에서는 카메라가 막힐 수 있어요', inappP: '메뉴(···)에서 "외부 브라우저로 열기"를 누르거나, 주소를 복사해 Safari나 Chrome에 붙여넣어 주세요.',
     noCamT: '카메라를 찾지 못했어요', noCamP: '다른 앱이 카메라를 쓰고 있으면 닫고 다시 시도해 주세요.', modelT: '얼굴 인식을 불러오지 못했어요', modelP: '인터넷 연결을 확인하고 다시 시도해 주세요.',
     retry: '다시 시도', openOut: '브라우저로 열기', copy: '주소 복사', copied: '복사했어요',
     empty: '아직 공개된 디자인이 없어요.\n샵에서 준비하고 있어요.', preview: '미리보기 · 통계에 포함되지 않아요', shopHero: '의 속눈썹,\n내 눈에서 먼저.' },
-  en: { noFace: 'Looking for your face...', loading: 'Getting face tracking ready...', sampleBook: 'This is a sample, so booking is not connected', saveFail: 'Could not save. Please take a screenshot',
+  en: { noFace: 'Looking for your face...', loading: 'Getting face tracking ready...', sampleBook: 'This is a sample, so booking is not connected',
     deniedT: 'Camera access is needed', deniedP: 'Allow the camera in your browser settings, then try again. Video is processed only on this device.',
     inappT: 'The camera may be blocked inside this app', inappP: 'Choose "Open in browser" from the menu (···), or copy the link into Safari or Chrome.',
     noCamT: 'No camera found', noCamP: 'Close other apps using the camera, then try again.', modelT: 'Face tracking did not load', modelP: 'Check your connection and try again.',
     retry: 'Try again', openOut: 'Open in browser', copy: 'Copy link', copied: 'Copied',
     empty: 'No designs are available yet.\nThe studio is getting them ready.', preview: 'Preview · not counted in results', shopHero: ' lashes,\non your eyes first.' },
 };
+Object.assign(L, window.LASH_I18N?.live);
 const t = (key) => (L[document.documentElement.lang] || L.en)[key];
 const copyText = key => window.copyText ? window.copyText(key) : '';
 
@@ -587,6 +588,7 @@ function setupDesigns() {
     return;
   }
   chips.replaceChildren(); grid.replaceChildren();
+  document.querySelector('[data-t="again"]').hidden = SHOP.designs.filter(d => d.sprite).length < 2;   // 디자인이 하나면 바꿔볼 것이 없음
   for (const d of SHOP.designs) {
     if (!d.sprite) continue;
     const key = 'd' + d.id, sp = d.sprite, img = new Image();
@@ -670,23 +672,6 @@ async function loadModel() {
 }
 let modelFailed = false;
 
-// 저장: 휴대폰은 공유창(사진 저장, 인스타 등), 안 되면 내려받기
-async function saveResult() {
-  const img = new Image(); img.src = capturedAfter; await img.decode();
-  const c = document.createElement('canvas'), bar = Math.round(img.width * 0.07); c.width = img.width; c.height = img.height + bar;
-  const x = c.getContext('2d'); x.drawImage(img, 0, 0); x.fillStyle = '#0d0e0f'; x.fillRect(0, img.height, c.width, bar);
-  x.fillStyle = '#fff'; x.textBaseline = 'middle'; x.font = `600 ${Math.round(bar * 0.38)}px sans-serif`;
-  const label = (SHOP ? SHOP.name + ' · ' : 'LASH PRO · ') + (window.names[style]?.[document.documentElement.lang] || '');
-  x.fillText(label, bar * 0.5, img.height + bar / 2, c.width - bar);
-  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
-  const file = new File([blob], `lash-${Date.now()}.jpg`, { type: 'image/jpeg' });
-  if (/Android|iPhone|iPad/i.test(UA) && navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
-  }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-}
-
 // ---- Init ----
 async function init() {
   if (SHOP) {
@@ -720,12 +705,7 @@ async function init() {
   const slider = document.querySelector('#strength');
   if (slider) slider.addEventListener('input', () => { strengthVal = slider.value / 120; });
 
-  // Save button — download captured result
   document.addEventListener('click', e => {
-    if (e.target.closest('[data-t="save"]') && capturedAfter) {
-      trackEvent('result_save', { style });
-      saveResult().catch(() => toast(t('saveFail')));
-    }
     // Book button — open booking URL or show toast
     if (e.target.closest('[data-t="book"]')) {
       const url = SHOP && (SHOP.booking_url || (SHOP.instagram && 'https://instagram.com/' + SHOP.instagram));

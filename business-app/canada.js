@@ -108,7 +108,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     });
     document.querySelector('.bars').setAttribute('role', 'img');
     document.querySelector('.bars').setAttribute('aria-label',
-      lang === 'ko' ? '주간 라이브 체험: 토요일이 가장 높습니다. 데모 샘플 데이터.' :
+      text[lang].barsLabel ? text[lang].barsLabel : lang === 'ko' ? '주간 라이브 체험: 토요일이 가장 높습니다. 데모 샘플 데이터.' :
         'Weekly live try-ons: Saturday is highest. Demo sample data.');
   };
   if(typeof render==='function')render();

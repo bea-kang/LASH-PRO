@@ -3,6 +3,7 @@
 !spikes/a-live-ar/server.py
 !spikes/a-live-ar/shop.py
 !spikes/a-live-ar/autopoints.py
+!spikes/a-live-ar/i18n.py
 !spikes/a-live-ar/studio.html
 !spikes/a-live-ar/lashcomp.py
 !spikes/a-live-ar/live.js

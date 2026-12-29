@@ -25,6 +25,7 @@ from PIL import Image, ImageOps
 from scipy import ndimage
 
 import autopoints
+import i18n
 import lashcomp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -324,7 +325,7 @@ def ai_points(img):
 
 
 # ---------------------------------------------------------------- 통계
-STAT_EVENTS = {"page_open": "visit", "live_design": "tryon", "result_save": "save", "booking_click": "booking"}
+STAT_EVENTS = {"page_open": "visit", "live_design": "tryon", "booking_click": "booking"}
 
 
 def record_event(evt, src):
@@ -349,9 +350,12 @@ def shop_stats(con, shop_id, days):
     prev = day(t - (2 * days - 1) * 86400)
 
     def totals(a, b):
-        r = {k: 0 for k in ("visit", "tryon", "save", "booking")}
-        for x in con.execute("SELECT event, COUNT(DISTINCT sid) n FROM stats WHERE shop_id=? AND day>=? AND day<=? GROUP BY event", (shop_id, a, b)):
+        r = {k: 0 for k in ("visit", "tryon", "more", "booking")}
+        for x in con.execute("SELECT event, COUNT(DISTINCT sid) n FROM stats WHERE shop_id=? AND day>=? AND day<=? AND event IN('visit','tryon','booking') GROUP BY event", (shop_id, a, b)):
             r[x["event"]] = x["n"]
+        # 디자인을 2개 이상 체험한 고객 수
+        r["more"] = con.execute("""SELECT COUNT(*) n FROM (SELECT sid FROM stats WHERE shop_id=? AND day>=? AND day<=? AND event='tryon' AND design_id<>''
+                                   GROUP BY sid HAVING COUNT(DISTINCT design_id)>1)""", (shop_id, a, b)).fetchone()["n"]
         return r
     daily = {d: {"day": d, "visit": 0, "tryon": 0} for d in span}
     for x in con.execute("SELECT day, event, COUNT(DISTINCT sid) n FROM stats WHERE shop_id=? AND day>=? AND event IN('visit','tryon') GROUP BY day, event", (shop_id, span[0])):
@@ -359,14 +363,14 @@ def shop_stats(con, shop_id, days):
             daily[x["day"]][x["event"]] = x["n"]
     designs = {}
     for x in con.execute("""SELECT d.id, d.name, s.event, COUNT(DISTINCT s.sid) n FROM designs d JOIN stats s ON s.design_id=d.id
-                            WHERE d.shop_id=? AND s.shop_id=? AND s.day>=? GROUP BY d.id, s.event""", (shop_id, shop_id, span[0])):
-        designs.setdefault(x["id"], {"id": x["id"], "name": x["name"], "tryon": 0, "save": 0, "booking": 0})[x["event"]] = x["n"]
+                            WHERE d.shop_id=? AND s.shop_id=? AND s.day>=? AND s.event IN('tryon','booking') GROUP BY d.id, s.event""", (shop_id, shop_id, span[0])):
+        designs.setdefault(x["id"], {"id": x["id"], "name": x["name"], "tryon": 0, "booking": 0})[x["event"]] = x["n"]
     src = [{"name": x["src"] or "direct", "visit": x["n"]} for x in con.execute(
         "SELECT src, COUNT(DISTINCT sid) n FROM stats WHERE shop_id=? AND day>=? AND event='visit' GROUP BY src ORDER BY n DESC LIMIT 8", (shop_id, span[0]))]
     guests = {}                                                 # 익명 고객별로 가장 멀리 간 행동 하나 (sid 는 내보내지 않는다)
-    rank = {"tryon": 0, "save": 1, "booking": 2}
-    for x in con.execute("""SELECT s.sid, s.day, s.event, COALESCE(d.name,'') design FROM stats s LEFT JOIN designs d ON d.id=s.design_id
-                            WHERE s.shop_id=? AND s.day>=? AND s.event<>'visit' ORDER BY s.day DESC, s.sid DESC""", (shop_id, span[0])):
+    rank, seen = {"tryon": 0, "more": 1, "booking": 2}, {}
+    for x in con.execute("""SELECT s.sid, s.day, s.event, s.design_id, COALESCE(d.name,'') design FROM stats s LEFT JOIN designs d ON d.id=s.design_id
+                            WHERE s.shop_id=? AND s.day>=? AND s.event IN('tryon','booking') ORDER BY s.day DESC, s.sid DESC""", (shop_id, span[0])):
         g = guests.get(x["sid"])
         if not g:
             if len(guests) >= 20:
@@ -374,6 +378,10 @@ def shop_stats(con, shop_id, days):
             g = guests[x["sid"]] = {"guest": sha(x["sid"])[:4].upper(), "day": x["day"], "stage": x["event"], "design": x["design"]}
         elif rank[x["event"]] > rank[g["stage"]]:
             g.update(stage=x["event"], design=x["design"] or g["design"])
+        if x["event"] == "tryon" and x["design_id"]:
+            seen.setdefault(x["sid"], set()).add(x["design_id"])
+            if g["stage"] == "tryon" and len(seen[x["sid"]]) > 1:
+                g["stage"] = "more"
     return {"days": days, "guests": list(guests.values()), "total": totals(span[0], span[-1]), "before": totals(prev, day(t - days * 86400)), "daily": list(daily.values()),
             "designs": sorted(designs.values(), key=lambda d: (-d["booking"], -d["tryon"])), "sources": src}
 
@@ -523,8 +531,8 @@ class StudioMixin:
                     html = html.replace("/*__MODERN__*/", f.read())
                 break
         boot = {"google": bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")), "ai": bool(hooks["ai_ready"]()),
-                "lang": self._pick_lang(), "base": self._base_url(), "dev": hooks["app_env"] == "dev", **boot}
-        self._reply(200, html.replace('"__BOOT__"', in_script(boot)).encode(), "text/html; charset=utf-8")
+                "lang": self._pick_lang(), "langs": i18n.LABELS, "i18n": i18n.STUDIO, "base": self._base_url(), "dev": hooks["app_env"] == "dev", **boot}
+        self._reply(200, html.replace("</head>", i18n.CSS + "</head>", 1).replace('"__BOOT__"', in_script(boot)).encode(), "text/html; charset=utf-8")
 
     # ---- 로그인
     def _invite(self, method, token):
