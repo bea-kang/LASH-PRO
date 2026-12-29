@@ -23,6 +23,7 @@ import urllib.request
 
 import requests
 import lashcomp
+import shop
 from PIL import Image
 
 sys.path.insert(0, os.path.join(HERE, "..", "eval")) if False else None
@@ -58,7 +59,6 @@ VISION_PROVIDER = os.environ.get("VISION_PROVIDER", "anthropic" if os.environ.ge
 ANTHROPIC_VISION_MODEL = os.environ.get("ANTHROPIC_VISION_MODEL", "claude-opus-5")
 
 # ---- Design storage (JSON file, persists across restarts) ----
-DESIGNS_FILE = os.path.join(HERE, "data", "designs.json")
 
 # ---- 개인정보 보관 (2026-12-29) ----
 # 연락처는 leads.jsonl, 행동 기록은 events.jsonl 로 분리. 둘 다 웹으로 직접 못 받고 관리자 비밀번호가 있어야 본다.
@@ -97,7 +97,7 @@ window._src=(function(){
 </script>"""
 DEV_BANNER = '<div style="position:fixed;left:8px;bottom:8px;z-index:9999;background:#b3261e;color:#fff;font:700 11px sans-serif;padding:4px 8px;pointer-events:none">TEST</div>'
 AUTH_FAIL_DELAY = 1.0   # 무차별 대입 늦추기 (초)
-PRIVACY_VERSION = "2026-12-29"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
+PRIVACY_VERSION = "2026-12-29b"   # /privacy 내용을 바꾸면 날짜도 바꿀 것 (신청마다 어떤 안내에 동의했는지 기록)
 LEAD_KEEP_DAYS = 183     # 신청자 연락처 보관 기간. 지나면 자동 삭제
 _data_lock = threading.Lock()
 # 웹에 공개하는 정적 파일은 이 목록뿐 (소스, runs/, data/, .env 등은 전부 404)
@@ -128,6 +128,11 @@ function sendLead(form,name,data,done,errText){
     .catch(function(){er.textContent=errText}).then(function(){b.disabled=false});
 }
 """
+
+
+shop.hooks.update(data_dir=lambda: DATA_DIR, app_env=APP_ENV, privacy_version=PRIVACY_VERSION,
+                  ai_ready=lambda: bool(os.environ.get("ANTHROPIC_API_KEY")),
+                  translate=lambda *a: translate(*a), eyepoints=lambda *a: eyepoints(*a))
 
 
 def append_private(name, row):
@@ -187,95 +192,6 @@ def load_leads():
     purge_leads()
     rows = read_private("leads.jsonl") + [e for e in read_private("events.jsonl") if e.get("phone") or e.get("email")]
     return sorted(rows, key=lambda r: str(r.get("ts", "")), reverse=True)
-
-
-def load_designs():
-    try:
-        with open(DESIGNS_FILE) as f:
-            designs = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-    # Backfill shop_id for existing designs
-    for d in designs:
-        if "shop_id" not in d:
-            d["shop_id"] = "default"
-    return designs
-
-
-def save_designs(designs):
-    os.makedirs(os.path.dirname(DESIGNS_FILE), exist_ok=True)
-    with open(DESIGNS_FILE, "w") as f:
-        json.dump(designs, f, ensure_ascii=False, indent=1)
-
-
-def design_out(d):
-    """Internal design dict -> API response dict."""
-    o = {k: d[k] for k in ("id", "name", "description", "lashmap", "created_at", "shop_id") if k in d}
-    if d.get("image_file"):
-        o["image_url"] = "/uploads/" + d["image_file"]
-    if d.get("sprite"):
-        s = d["sprite"]
-        o["sprite"] = {k: s[k] for k in ("inner", "outer", "w", "up", "ref_lash") if k in s}
-        if s.get("png_file"):
-            o["sprite"]["png_url"] = "/uploads/" + s["png_file"]
-    return o
-
-
-LASHMAP_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "is_lash_photo": {"type": "boolean"},
-        # 시판 속눈썹(스트립) 제품 사진: 흰/단색 배경에 띠 형태. 이 경우 눈 기준점 대신 띠 양 끝점을 씀
-        "is_product_strip": {"type": "boolean"},
-        # 제품 사진 안의 '착용 눈 실사' 영역 (있으면 그걸 레퍼런스로 씀, 2026-10-30). 이미지 폭·높이 대비 0~1
-        "has_worn_eye_photo": {"type": "boolean"},
-        "worn_x0": {"type": "number"}, "worn_y0": {"type": "number"}, "worn_x1": {"type": "number"}, "worn_y1": {"type": "number"},
-        "strip_left_x": {"type": "number"}, "strip_left_y": {"type": "number"},
-        "strip_right_x": {"type": "number"}, "strip_right_y": {"type": "number"},
-        "strip_lashes_side": {"type": "string", "enum": ["up", "down", "left", "right"]},
-        "curl": {"type": "string", "enum": ["J", "C", "D"]},
-        # structured output은 minItems>1, minimum/maximum을 안 받음 → 5구간 개별 필드 + 서버에서 클램프
-        "len_inner_mm": {"type": "integer"},
-        "len_inner_mid_mm": {"type": "integer"},
-        "len_center_mm": {"type": "integer"},
-        "len_outer_mid_mm": {"type": "integer"},
-        "len_outer_mm": {"type": "integer"},
-        "volume": {"type": "string", "enum": ["natural", "volume", "mega"]},
-        "style": {"type": "string", "enum": ["natural", "cat", "doll"]},
-        "texture": {"type": "string", "enum": ["even", "wispy"]},
-        "lower_lashes": {"type": "boolean"},
-        "drama": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
-        # 레퍼런스 눈 기준점 (이미지 폭·높이 대비 0~1). 눈이 여러 개면 가장 크고 선명한 눈 하나
-        "inner_corner_x": {"type": "number"}, "inner_corner_y": {"type": "number"},
-        "outer_corner_x": {"type": "number"}, "outer_corner_y": {"type": "number"},
-        "lash_root_center_x": {"type": "number"}, "lash_root_center_y": {"type": "number"},
-        "confidence": {"type": "number"},
-        "notes": {"type": "string"},
-    },
-    "required": ["has_worn_eye_photo", "worn_x0", "worn_y0", "worn_x1", "worn_y1", "is_lash_photo", "is_product_strip", "strip_left_x", "strip_left_y", "strip_right_x", "strip_right_y", "strip_lashes_side", "curl", "len_inner_mm", "len_inner_mid_mm", "len_center_mm", "len_outer_mid_mm", "len_outer_mm", "volume", "style", "texture", "lower_lashes", "drama", "inner_corner_x", "inner_corner_y", "outer_corner_x", "outer_corner_y", "lash_root_center_x", "lash_root_center_y", "confidence", "notes"],
-    "additionalProperties": False,
-}
-
-PROMPT = """이 사진은 속눈썹 디자인 레퍼런스입니다. (a) 샵 시술 결과 사진이거나 (b) 시판 속눈썹(스트립/붙임 속눈썹) 제품 사진입니다. 이 디자인을 다른 사람 눈에 재현하기 위한 래시 맵(시술 사양)으로 번역하세요.
-
-- is_product_strip: 눈이 아니라 제품 자체(띠에 붙은 속눈썹, 보통 흰/단색 배경, 케이스 위)가 찍힌 사진이면 true. 이 경우 strip_left/right는 띠(뿌리 밴드)의 양 끝점(이미지 폭·높이 대비 0~1), strip_lashes_side는 띠 기준으로 속눈썹 가닥이 뻗어 있는 방향. 제품이 여러 개면 가장 크고 선명한 것 하나. 눈 사진이면 false로 두고 strip 값은 0, side는 up.
-
-- has_worn_eye_photo / worn_x0,y0,x1,y1: 제품 사진 안에 '실제 눈에 착용한 모습' 실사(눈·홍채·눈꺼풀이 보이는 사진)가 같이 들어 있으면 true 와 그 영역의 바운딩 박스(왼쪽 위 x0,y0 / 오른쪽 아래 x1,y1, 0~1). 케이스·클러스터 일러스트·핀셋 그림은 제외. 없으면 false 와 0.
-- curl: J(거의 직선, 살짝 올라감) / C(표준 컬) / D(강한 컬, 눈꺼풀 쪽으로 많이 감김)
-- len_inner_mm → len_inner_mid_mm → len_center_mm → len_outer_mid_mm → len_outer_mm: 눈앞(내안각)부터 눈꼬리(외안각)까지 5구간의 연장 길이(mm). 실제 샵 사양 범위(6~15mm)로. 사진의 자연 속눈썹 길이와 비교해 추정.
-- volume: natural(1:1 클래식, 성근 느낌) / volume(2~4D, 촘촘) / mega(5D 이상, 매우 빽빽)
-- style: natural(균일) / cat(눈꼬리로 갈수록 길어짐) / doll(중앙이 가장 김)
-- texture: even(길이가 고르게 정렬된 클래식/볼륨) / wispy(몇 가닥씩 뾰족하게 모여 스파이크를 이루는 요정·위스피 스타일. 긴 스파이크와 짧은 베이스가 번갈아 보임)
-- lower_lashes: 아래 속눈썹에도 연장/스파이크가 있으면 true.
-- drama: 과감도 1(아주 자연스러움)~5(매우 과감, 길고 빽빽). 샵 레퍼런스는 대개 3~5. 실제보다 낮게 읽는 경향이 있으니 보이는 그대로.
-- inner_corner / outer_corner / lash_root_center: 사진에서 가장 크고 선명한 눈 하나의 기준점. 이미지 폭·높이 대비 0~1 좌표. inner_corner는 코 쪽 눈구석(눈물점), outer_corner는 바깥 눈꼬리 끝, lash_root_center는 윗눈꺼풀 속눈썹 뿌리 라인의 한가운데(눈동자 위쪽 라인). 눈이 감겨 있어도 라인 기준으로.
-- confidence: 0~1. 사진이 눈을 감고 있거나 접사라 열린 눈 상태를 추정해야 하면 낮게.
-- notes: 한 줄. 특징(예: "눈꼬리 3구간만 길게, 컬러 브라운") 또는 추정 근거.
-- 속눈썹 사진이 아니면 is_lash_photo=false 로 하고 나머지는 기본값(C, 8-9-10-10-9, natural, natural, even, 0).
-"""
-
-
-_anthropic = None
 
 
 def anthropic_client():
@@ -644,68 +560,7 @@ def judge_result(ref_b64, ref_mime, out_b64, out_mime, crop_left=True):
         return None
 
 
-def _auto_sprite(b64, mt, lashmap, design_id, uploads_dir):
-    """Auto-generate sprite PNG + anchors from a lash reference photo.
-    1. Use eyepoints() to get precise 5-point root line
-    2. Run lashcomp.rect_sprite() to extract the flattened (u,v) sprite
-    3. Save PNG to uploads/ and return metadata dict."""
-    try:
-        img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
-        W, H = img.size
-        # If product strip with worn eye, we'd already have re-processed — use whatever lashmap has
-        m = lashmap
-        # Get crop of the eye region for precise point detection
-        ix, iy = m.get("inner_corner_x", 0.3), m.get("inner_corner_y", 0.5)
-        ox, oy = m.get("outer_corner_x", 0.7), m.get("outer_corner_y", 0.5)
-        if ix == 0 and iy == 0 and ox == 0 and oy == 0:
-            return None
-        # Crop around the eye for 2nd-pass precise detection
-        eye_w = ((ox - ix) ** 2 + (oy - iy) ** 2) ** 0.5 * max(W, H)
-        cx, cy = (ix + ox) / 2 * W, (iy + oy) / 2 * H
-        cw = min(W, eye_w * 2.2)
-        ch = min(H, cw * 0.7)
-        x0 = max(0, min(W - cw, cx - cw / 2))
-        y0 = max(0, min(H - ch, cy - ch * 0.55))
-        crop = img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch)))
-        scale = max(1, 1024 / cw)
-        crop = crop.resize((int(cw * scale), int(ch * scale)), Image.LANCZOS)
-        buf = io.BytesIO()
-        crop.save(buf, "JPEG", quality=90)
-        crop_b64 = base64.b64encode(buf.getvalue()).decode()
-        pts = eyepoints(crop_b64, "image/jpeg", lower=bool(m.get("lower_lashes")))
-        # Map back to full image coords
-        def back(nx, ny):
-            return (x0 + nx * cw, y0 + ny * ch)
-        eye = {
-            "inner": back(pts["inner_corner_x"], pts["inner_corner_y"]),
-            "outer": back(pts["outer_corner_x"], pts["outer_corner_y"]),
-            "root": [back(pts[f"root_x{j}"], pts[f"root_y{j}"]) for j in range(5)],
-        }
-        if f"lower_x0" in pts:
-            eye["lower"] = [back(pts[f"lower_x{j}"], pts[f"lower_y{j}"]) for j in range(5)]
-        t0 = time.time()
-        up = lashcomp.rect_sprite(img, eye, "root")
-        sprite_file = design_id + "_sprite.png"
-        with open(os.path.join(uploads_dir, sprite_file), "wb") as f:
-            f.write(up["png"])
-        result = {
-            "png_file": sprite_file,
-            "inner": up["inner"],
-            "outer": up["outer"],
-            "w": up["w"],
-            "up": up["up"],
-            "ref_lash": up["ref_lash"],
-        }
-        sys.stderr.write("auto_sprite %s: %.1fs alpha %.3f\n" % (design_id, time.time() - t0, up["alpha_mean"]))
-        return result
-    except Exception as e:  # noqa: BLE001
-        sys.stderr.write("auto_sprite: ERR %s\n" % e)
-        import traceback
-        traceback.print_exc()
-        return None
-
-
-class Handler(SimpleHTTPRequestHandler):
+class Handler(shop.StudioMixin, SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=HERE, **kw)
 
@@ -748,6 +603,19 @@ class Handler(SimpleHTTPRequestHandler):
         if path not in PUBLIC_FILES and not PUBLIC_IMAGES.match(path):
             self.send_error(404)
             return None
+        if path.startswith("/uploads/"):
+            try:
+                f = open(os.path.join(DATA_DIR, "media", os.path.basename(path)), "rb")
+            except OSError:
+                self.send_error(404)
+                return None
+            self.send_response(200)
+            self.send_header("Content-Type", self.guess_type(path))
+            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "public, max-age=604800, immutable")
+            self.end_headers()
+            return f
         self.path = path
         return super().send_head()
 
@@ -823,7 +691,8 @@ class Handler(SimpleHTTPRequestHandler):
                 purge_leads()
                 append_private("leads.jsonl", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **lead, **contact, "src": evt["src"], "consent": PRIVACY_VERSION})
             append_private("events.jsonl", evt)      # 연락처와 IP 는 넣지 않는다
-        except OSError as e:
+            shop.record_event(evt, source_label(evt["src"]))
+        except (OSError, shop.sqlite3.Error) as e:
             sys.stderr.write("event save: ERR %s\n" % e)
             return self._json(500, {"error": "save failed"})
         return self._json(200, {"ok": True})
@@ -837,8 +706,53 @@ class Handler(SimpleHTTPRequestHandler):
         return self._send_html(f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>LASH PRO 신청자</title>
 <style>body{{font-family:-apple-system,system-ui,sans-serif;margin:0 auto;padding:24px 16px;max-width:960px;background:#f4f4f2;color:#0d0e0f}}h1{{font-size:22px;margin:0 0 4px}}p{{color:#5c5f5a;font-size:14px}}a{{color:#357000}}div{{overflow-x:auto;background:#fff;border:1px solid #d7d9d2}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid #e6e7e2;white-space:nowrap}}</style></head><body>
-<h1>신청자 {len(leads)}명</h1><p><a href="/admin/leads.csv">CSV 내려받기</a> · <a href="/analytics">방문 통계</a></p>
-<div><table><tr>{head}</tr>{body or '<tr><td colspan="8">아직 신청이 없어요.</td></tr>'}</table></div></body></html>""")
+<section><h1>셀러</h1><p>초대 링크는 7일 동안 한 번만 쓸 수 있어요. 기존 셀러가 로그인을 잃어버리면 "로그인 링크"를 새로 보내주세요.</p>
+<form id="inv"><input name="note" placeholder="메모 (예: 성수 A샵 원장님)" maxlength="60" required> <button>초대 링크 만들기</button></form><p id="out" role="status"></p>
+<div><table><thead><tr><th>샵</th><th>주소</th><th>연락처</th><th>인스타</th><th>공개 디자인</th><th>방문</th><th></th></tr></thead><tbody id="shops"></tbody></table></div></section><h1 style="margin-top:32px">출시 알림 신청자 {len(leads)}명</h1><p><a href="/admin/leads.csv">CSV 내려받기</a> · <a href="/analytics">방문 통계</a></p>
+<div><table><tr>{head}</tr>{body or '<tr><td colspan="8">아직 신청이 없어요.</td></tr>'}</table></div>
+<style>form{{display:flex;gap:8px;flex-wrap:wrap}}input{{flex:1;min-width:200px;padding:10px;border:1px solid #d7d9d2;font:inherit}}button{{padding:10px 14px;border:0;background:#0d0e0f;color:#fff;font:inherit;cursor:pointer}}td button{{padding:6px 10px;font-size:13px}}#out{{word-break:break-all;color:#0d0e0f}}</style>
+<script>
+const api=(p,b)=>fetch('/api/admin/'+p,b?{{method:'POST',headers:{{'Content-Type':'application/json','X-LP':'1'}},body:JSON.stringify(b)}}:{{}}).then(r=>{{if(!r.ok)throw r.status;return r.json()}});
+const out=document.getElementById('out');
+function link(b){{api('invites',b).then(r=>{{out.textContent='이 링크를 셀러에게만 보내세요 ('+r.days+'일): '+r.url;navigator.clipboard&&navigator.clipboard.writeText(r.url).catch(()=>{{}})}}).catch(()=>out.textContent='만들지 못했어요. 다시 시도해 주세요.')}}
+document.getElementById('inv').onsubmit=e=>{{e.preventDefault();link({{note:e.target.note.value}});e.target.reset()}};
+api('shops').then(rows=>{{const tb=document.getElementById('shops');for(const s of rows){{const tr=tb.insertRow();[s.name||s.note||s.email||'(이름 없음)',s.slug?'/'+s.slug:'등록 전',s.phone,s.instagram,s.designs,s.visits].forEach((v,i)=>{{const c=tr.insertCell();if(i===1&&s.slug){{const a=document.createElement('a');a.href='/'+s.slug;a.textContent=v;c.append(a)}}else c.textContent=v??''}});const b=document.createElement('button');b.textContent='로그인 링크';b.onclick=()=>link({{user_id:s.user_id,note:s.name||s.note}});tr.insertCell().append(b)}}if(!rows.length)tb.innerHTML='<tr><td colspan="7">아직 셀러가 없어요.</td></tr>'}});
+</script></body></html>""")
+
+    def _app_page(self, data):
+        with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        if self._pick_lang() == "en":
+            html = html.replace('<html lang="ko"', '<html lang="en"', 1).replace("let lang='ko'", "let lang='en'", 1)
+        if data:
+            esc = html_lib.escape
+            en = self._pick_lang() == "en"
+            title = f'{data["name"]} · ' + ("Live lash try-on" if en else "속눈썹 라이브 체험")
+            desc = "Try our lash designs on your own eyes before you book." if en else "예약 전에 내 눈에서 먼저 확인해 보세요."
+            meta = f'<title>{esc(title)}</title><meta name="description" content="{desc}"><meta property="og:title" content="{esc(title)}"><meta property="og:description" content="{desc}">'
+            if data["designs"]:
+                meta += f'<meta property="og:image" content="{esc(self._base_url() + data["designs"][0]["image_url"])}">'
+            html = re.sub(r"<title>.*?</title>", lambda m: meta, html, count=1)
+            html = html.replace("<head>", "<head><script>window.LASH_SHOP=" + shop.in_script(data) + "</script>", 1)
+        return self._send_html(html)
+
+    def _shop_page(self, slug):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        r = self.shop_page(slug, preview=q.get("preview") == ["1"])
+        if r and (r[0] == "moved" or "shop" in q):
+            q.pop("shop", None)
+            to = r[1] if r[0] == "moved" else r[1]["slug"]
+            self.send_response(302)
+            self.send_header("Location", "/" + to + ("?" + urllib.parse.urlencode(q, doseq=True) if q else ""))
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if r:
+            return self._app_page(r[1])
+        en = self._pick_lang() == "en"
+        t, p, b = (("We can't find this studio", "The link may have changed. Check it again with your studio.", "Try the sample designs") if en else
+                   ("샵을 찾을 수 없어요", "주소가 바뀌었을 수 있어요. 샵에 링크를 다시 확인해 주세요.", "샘플 디자인으로 체험하기"))
+        return self._send_html(f"""<!doctype html><html lang="{'en' if en else 'ko'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>LASH PRO</title>
+<style>body{{font-family:Pretendard,-apple-system,system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-content:center;padding:24px;background:#f4f4f2;color:#0d0e0f;text-align:center}}h1{{font-size:26px;margin:0 0 8px}}p{{color:#60645d;margin:0 0 24px}}a{{background:#0d0e0f;color:#fff;padding:16px 24px;text-decoration:none;font-weight:600}}</style></head><body><h1>{t}</h1><p>{p}</p><a href="/">{b}</a></body></html>""", 404)
 
     def _privacy(self):
         """신청 폼의 개인정보 안내. 내용을 바꾸면 PRIVACY_VERSION 도 바꿀 것."""
@@ -851,6 +765,7 @@ class Handler(SimpleHTTPRequestHandler):
                 ("How long", "6 months from sign-up, then deleted. Ask us and we will delete it sooner. Automatic backups may keep a copy for up to 5 more days."),
                 ("Where it is stored", "On an encrypted disk at our hosting provider, Fly.io, Inc. (USA), in its Tokyo, Japan region. It is sent over an encrypted connection when you submit the form."),
                 ("Usage records", "We record page views and clicks without your contact details. The main landing page also uses Google Analytics."),
+                ("Studio accounts", "If you open a studio we keep your studio name, phone number, Instagram, booking link, login identifier (your Google email if you use Google) and the photos you upload, to run your try-on page. We keep them until you delete your studio in Settings. Photos of published designs are public."),
                 ("Camera", "The live try-on runs in your browser. Your face video is not sent to our server."),
                 ("Your choice", "You can decline. We just will not be able to send you launch updates."),
                 ("Contact", "To view, correct or delete your details, message " + insta + " on Instagram.")]
@@ -861,6 +776,7 @@ class Handler(SimpleHTTPRequestHandler):
                 ("보관 기간", "신청일부터 6개월 보관한 뒤 삭제해요. 요청하면 그 전에도 삭제합니다. 자동 백업에는 최대 5일 더 남을 수 있어요."),
                 ("보관 장소(국외)", "호스팅 업체 Fly.io, Inc.(미국)의 일본 도쿄 서버에 암호화된 디스크로 보관해요. 신청 버튼을 누를 때 암호화된 연결로 전송됩니다."),
                 ("이용 기록", "방문과 클릭 기록은 연락처 없이 저장해요. 메인 랜딩 페이지는 Google Analytics도 사용합니다."),
+                ("셀러 계정", "샵을 만들면 체험 페이지 운영을 위해 샵 이름, 전화번호, 인스타 계정, 예약 링크, 로그인 정보(구글 로그인 시 이메일), 올린 사진을 저장해요. 설정에서 샵을 삭제할 때까지 보관합니다. 공개한 디자인 사진은 누구나 볼 수 있어요."),
                 ("카메라", "라이브 체험은 내 브라우저 안에서만 처리돼요. 얼굴 영상은 서버로 보내지 않습니다."),
                 ("동의를 거부할 권리", "동의하지 않아도 돼요. 다만 출시 안내를 보내드릴 수 없습니다."),
                 ("문의", "열람·수정·삭제를 원하면 인스타그램 " + insta + " 로 메시지를 보내주세요.")]
@@ -887,6 +803,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.studio_route("GET"):
+            return
         route = urllib.parse.urlsplit(self.path).path.rstrip("/")
         if route in ("/admin", "/admin/leads.csv", "/analytics"):
             self._private = True
@@ -894,28 +812,17 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             return {"/admin": self._leads, "/admin/leads.csv": self._leads_csv, "/analytics": self._analytics}[route]()
         if route in ("", "/index.html"):
-            with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
-                html = f.read()
-            if self._pick_lang() == "en":
-                html = html.replace('<html lang="ko"', '<html lang="en"', 1).replace("let lang='ko'", "let lang='en'", 1)
-            return self._send_html(html)
+            old = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("shop")   # 예전 ?shop= 링크
+            return self._shop_page(old[0]) if old else self._app_page(None)
         if route == "/privacy":
             return self._privacy()
-        if self.path.startswith("/api/designs"):
-            from urllib.parse import urlparse, parse_qs
-            qs = parse_qs(urlparse(self.path).query)
-            shop = qs.get("shop", [None])[0]
-            designs = load_designs()
-            if shop:
-                designs = [d for d in designs if d.get("shop_id") == shop]
-            return self._json(200, [design_out(d) for d in designs])
-        if self.path.startswith("/waitlist"):
+        if route == "/waitlist":
             return self._waitlist("consumer")
-        if self.path.startswith("/main"):
+        if route == "/main":
             return self._main()
-        if self.path.startswith("/business"):
+        if route == "/business":
             return self._business()
-        if self.path.startswith("/demo"):
+        if route == "/demo":
             # redirect /demo → /business (preserve query string)
             from urllib.parse import urlparse, parse_qs, urlencode
             qs = parse_qs(urlparse(self.path).query)
@@ -936,16 +843,18 @@ class Handler(SimpleHTTPRequestHandler):
                 self.wfile.write(body)
                 return
             return self._json(404, {"error": "QA report not found. Run: python3 spikes/eval/qa_report.py"})
+        if re.fullmatch(r"/[^/.]+", route):
+            return self._shop_page(urllib.parse.unquote(route[1:]))
         return super().do_GET()
 
     def do_POST(self):
+        if self.studio_route("POST"):
+            return
         if self.path == "/api/events":
             return self._save_event()
-        # 사진을 저장하거나 디자인을 바꾸는 요청은 관리자만
-        if self.path in ("/api/designs", "/api/tryon", "/api/feedback") and not self._admin_ok():
+        # 사진을 저장하거나 AI 비용이 드는 실험용 요청은 관리자만
+        if self.path in ("/api/tryon", "/api/feedback", "/api/eyepoints", "/api/lashsprite", "/api/lashmap") and not self._admin_ok():
             return
-        if self.path == "/api/designs":
-            return self._create_design()
         if self.path == "/api/tryon":
             return self.do_tryon()
         if self.path == "/api/feedback":
@@ -1000,13 +909,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(500, {"error": str(e)})
 
 
-    def _send_html(self, html):
+    def _send_html(self, html, status=200):
         if not self._private:
             html = html.replace("<head>", "<head>" + SOURCE_JS, 1)
             if APP_ENV == "dev":
                 html = html.replace("</body>", DEV_BANNER + "</body>", 1)
         body = html.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         if not self._private:
             self.send_header("Cache-Control", "private, no-cache")
@@ -2298,92 +2207,13 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{text-align:lef
         except Exception as e:  # noqa: BLE001
             return self._json(500, {"error": str(e)})
 
-    def _create_design(self):
-        n = int(self.headers.get("Content-Length", 0))
-        try:
-            req = json.loads(self.rfile.read(n))
-            data_url = req.get("image", "")
-            name = (req.get("name") or "").strip()[:100]
-            desc = (req.get("description") or "").strip()[:100]
-            shop_id = (req.get("shop_id") or "default").strip()[:50]
-            if not data_url:
-                return self._json(400, {"error": "image required"})
-            mt, b64 = split_data_url(data_url)
-            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mt, "jpg")
-            design_id = str(int(time.time() * 1000))
-            img_file = design_id + "." + ext
-            uploads = os.path.join(HERE, "uploads")
-            os.makedirs(uploads, exist_ok=True)
-            with open(os.path.join(uploads, img_file), "wb") as f:
-                f.write(base64.b64decode(b64))
-            lashmap = None
-            try:
-                lashmap = translate(b64, mt)
-            except Exception as e:
-                sys.stderr.write("design analysis: %s\n" % e)
-            # Auto-generate sprite if lash photo detected
-            sprite_data = None
-            if lashmap and lashmap.get("is_lash_photo"):
-                sprite_data = _auto_sprite(b64, mt, lashmap, design_id, uploads)
-            design = {"id": design_id, "name": name or "Untitled", "description": desc,
-                      "image_file": img_file, "lashmap": lashmap, "shop_id": shop_id,
-                      "sprite": sprite_data,
-                      "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-            designs = load_designs()
-            designs.append(design)
-            save_designs(designs)
-            sys.stderr.write("design created: %s (%s)\n" % (design_id, name))
-            return self._json(201, design_out(design))
-        except Exception as e:
-            sys.stderr.write("design create: ERR %s\n" % e)
-            return self._json(500, {"error": str(e)})
-
     def do_PUT(self):
-        if not self._admin_ok():
-            return
-        if self.path.startswith("/api/designs/"):
-            design_id = self.path[len("/api/designs/"):]
-            n = int(self.headers.get("Content-Length", 0))
-            try:
-                req = json.loads(self.rfile.read(n))
-                designs = load_designs()
-                for d in designs:
-                    if d["id"] == design_id:
-                        if "name" in req:
-                            d["name"] = (req["name"] or "").strip()[:100]
-                        if "description" in req:
-                            d["description"] = (req["description"] or "").strip()[:100]
-                        save_designs(designs)
-                        return self._json(200, design_out(d))
-                return self._json(404, {"error": "design not found"})
-            except Exception as e:
-                return self._json(500, {"error": str(e)})
-        self._json(404, {"error": "not found"})
+        if not self.studio_route("PUT"):
+            self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
-        if not self._admin_ok():
-            return
-        if self.path.startswith("/api/designs/"):
-            design_id = self.path[len("/api/designs/"):]
-            designs = load_designs()
-            found = None
-            for i, d in enumerate(designs):
-                if d["id"] == design_id:
-                    found = designs.pop(i)
-                    break
-            if not found:
-                return self._json(404, {"error": "design not found"})
-            if found.get("image_file"):
-                p = os.path.join(HERE, "uploads", found["image_file"])
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
-            save_designs(designs)
-            sys.stderr.write("design deleted: %s\n" % design_id)
-            return self._json(200, {"ok": True})
-        self._json(404, {"error": "not found"})
+        if not self.studio_route("DELETE"):
+            self._json(404, {"error": "not found"})
 
 
 if __name__ == "__main__":

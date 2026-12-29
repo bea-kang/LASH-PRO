@@ -2,18 +2,15 @@
  * live.js — Camera + MediaPipe Face Mesh + Live lash rendering + API integration
  * Connects the Figma Make client prototype to the real lash try-on backend.
  *
- * Usage: server.py on localhost:8787, open client-app/index.html in browser.
- * Set window.LASH_API before this module loads to override the server URL.
+ * server.py 가 샵 페이지(/<샵이름>)를 열 때 window.LASH_SHOP 에 그 샵의 공개 디자인만 넣어준다. 없으면 샘플 체험.
  */
 import { FaceLandmarker, FilesetResolver } from
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
-// Derive API URL from current page (so it works from any device, not just localhost)
-const API = window.LASH_API || window.location.origin.replace(/:\d+$/, ':8787');
-
-// Read booking URL from query param (set by business app's share link)
+const SHOP = window.LASH_SHOP || null;
+const UA = navigator.userAgent;
+const IN_APP = /Instagram|FBAN|FBAV|KAKAOTALK|Line\/|NAVER\(inapp/i.test(UA);
 const _params = new URLSearchParams(window.location.search);
-if (_params.get('booking')) window.LASH_BOOKING_URL = _params.get('booking');
 
 // ---- Session + attribution tracking ----
 const fromSource = _params.get('from') || 'direct';
@@ -41,10 +38,21 @@ const VOL = { natural: [40, 1], volume: [42, 2], mega: [44, 3] };
 
 // ---- i18n (local to module, synced with document lang) ----
 const L = {
-  ko: { noFace: '얼굴을 찾고 있어요...', cameraOff: '카메라를 사용할 수 없어요', bookingSoon: '예약 기능을 준비하고 있어요' },
-  en: { noFace: 'Looking for your face...', cameraOff: 'Camera not available', bookingSoon: 'Booking is coming soon' },
+  ko: { noFace: '얼굴을 찾고 있어요...', loading: '얼굴 인식을 준비하고 있어요...', sampleBook: '샘플 체험이라 예약은 연결되지 않아요', saveFail: '저장하지 못했어요. 화면을 캡처해 주세요',
+    deniedT: '카메라 허용이 필요해요', deniedP: '주소창의 카메라 설정에서 허용으로 바꾼 뒤 다시 시도해 주세요. 영상은 이 기기 안에서만 처리돼요.',
+    inappT: '이 앱 안에서는 카메라가 막힐 수 있어요', inappP: '메뉴(···)에서 "외부 브라우저로 열기"를 누르거나, 주소를 복사해 Safari나 Chrome에 붙여넣어 주세요.',
+    noCamT: '카메라를 찾지 못했어요', noCamP: '다른 앱이 카메라를 쓰고 있으면 닫고 다시 시도해 주세요.', modelT: '얼굴 인식을 불러오지 못했어요', modelP: '인터넷 연결을 확인하고 다시 시도해 주세요.',
+    retry: '다시 시도', openOut: '브라우저로 열기', copy: '주소 복사', copied: '복사했어요',
+    empty: '아직 공개된 디자인이 없어요.\n샵에서 준비하고 있어요.', preview: '미리보기 · 통계에 포함되지 않아요', shopHero: '의 속눈썹,\n내 눈에서 먼저.' },
+  en: { noFace: 'Looking for your face...', loading: 'Getting face tracking ready...', sampleBook: 'This is a sample, so booking is not connected', saveFail: 'Could not save. Please take a screenshot',
+    deniedT: 'Camera access is needed', deniedP: 'Allow the camera in your browser settings, then try again. Video is processed only on this device.',
+    inappT: 'The camera may be blocked inside this app', inappP: 'Choose "Open in browser" from the menu (···), or copy the link into Safari or Chrome.',
+    noCamT: 'No camera found', noCamP: 'Close other apps using the camera, then try again.', modelT: 'Face tracking did not load', modelP: 'Check your connection and try again.',
+    retry: 'Try again', openOut: 'Open in browser', copy: 'Copy link', copied: 'Copied',
+    empty: 'No designs are available yet.\nThe studio is getting them ready.', preview: 'Preview · not counted in results', shopHero: ' lashes,\non your eyes first.' },
 };
 const t = (key) => (L[document.documentElement.lang] || L.en)[key];
+const copyText = key => window.copyText ? window.copyText(key) : '';
 
 // ---- State ----
 let lm = null;                       // face landmarker
@@ -61,6 +69,7 @@ let lastVideoTime = -1;
 let capturedBefore = null;           // data URL of bare frame
 let capturedAfter = null;            // data URL of frame with lashes
 let cameraReady = false;
+const tried = new Set();
 let faceDetectedOnce = false;        // track first face detection
 const openMax = { R: 0.2, L: 0.2 };
 
@@ -249,7 +258,8 @@ function drawLidStrips(ctx, U, R, rw, sprite, k, rootOff) {
 // Clip rendering region to below the eyebrow (prevents lash sprites overlapping brow)
 function clipBelowBrow(ctx, landmarks, side, W, H, eyeW) {
   const idx = side === 'R' ? R_BROW : L_BROW;
-  const pts = idx.map(j => v2(landmarks[j].x * W, landmarks[j].y * H));
+  // 왼쪽 눈썹은 점 순서가 반대(바깥→안쪽)라, 정렬하지 않으면 영역이 꼬여 왼쪽 눈 속눈썹이 잘린다
+  const pts = idx.map(j => v2(landmarks[j].x * W, landmarks[j].y * H)).sort((a, b) => a.x - b.x);
   const off = eyeW * 0.02, m = eyeW * 0.5;
   ctx.beginPath();
   ctx.moveTo(pts[0].x - m, pts[0].y + off);
@@ -391,6 +401,28 @@ function drawWithLashes(ctx, canvas, src, W, H, landmarks, withLashes) {
   ctx.restore();
 }
 
+// ---- 막혔을 때 안내 ----
+function showHelp(kind) {
+  document.querySelector('.help')?.remove();
+  const box = document.createElement('div'); box.className = 'help'; box.setAttribute('role', 'alert');
+  const h = document.createElement('h2'), p = document.createElement('p');
+  h.textContent = t(kind + 'T'); p.textContent = t(kind + 'P'); box.append(h, p);
+  const btn = (label, fn, cls) => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; box.append(b); return b; };
+  const here = location.href;
+  if (kind === 'inapp') {
+    if (/KAKAOTALK/i.test(UA)) btn(t('openOut'), () => { location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(here); }, 'primary');
+    else if (/Android/i.test(UA)) btn(t('openOut'), () => { location.href = 'intent://' + here.replace(/^https?:\/\//, '') + '#Intent;scheme=https;end'; }, 'primary');
+    const c = btn(t('copy'), async () => { try { await navigator.clipboard.writeText(here); c.textContent = t('copied'); } catch { prompt(t('copy'), here); } }, 'secondary');
+  }
+  btn(t('retry'), () => { box.remove(); if (kind === 'model') loadModel(); onScreen(currentScreen); }, 'secondary');
+  (document.querySelector('.screen.active') || document.body).append(box);
+}
+
+function toast(msg) {
+  const el = document.createElement('div'); el.className = 'toast'; el.setAttribute('role', 'status'); el.textContent = msg;
+  document.body.appendChild(el); setTimeout(() => el.remove(), 2600);
+}
+
 // ---- Camera management ----
 async function startCamera() {
   if (!videoEl) {
@@ -402,6 +434,7 @@ async function startCamera() {
   }
   if (videoEl.srcObject) return true;
   try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
     const s = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false,
@@ -413,12 +446,8 @@ async function startCamera() {
     return true;
   } catch (e) {
     console.error('Camera failed:', e);
-    trackEvent('camera_start', { ok: false });
-    // Show error in camera status
-    const statusEl = document.querySelector('[data-screen="2"] .status');
-    if (statusEl) {
-      statusEl.textContent = t('cameraOff');
-    }
+    trackEvent('camera_start', { ok: false, reason: e.name || 'unsupported', in_app: IN_APP });
+    showHelp(IN_APP ? 'inapp' : e.name === 'NotAllowedError' ? 'denied' : 'noCam');
     return false;
   }
 }
@@ -446,11 +475,8 @@ function runCameraPreview() {
     // Update status text
     const statusEl = document.querySelector('[data-screen="2"] .status');
     if (statusEl) {
-      if (lastLandmarks) {
-        statusEl.setAttribute('data-t', 'cameraStatus');
-      } else {
-        statusEl.textContent = t('noFace');
-      }
+      const msg = !lm ? t('loading') : lastLandmarks ? copyText('cameraStatus') : t('noFace');
+      if (statusEl.textContent !== msg) statusEl.textContent = msg;
     }
   }
   animId = requestAnimationFrame(runCameraPreview);
@@ -474,6 +500,7 @@ function runLiveOverlay() {
       lastLandmarks = res.faceLandmarks?.[0] || null;
     }
     drawWithLashes(liveCtx, liveCanvas, videoEl, W, H, lastLandmarks, true);
+    if (lastLandmarks && !tried.has(style)) { tried.add(style); trackEvent('live_design', { style }); }
     if (lastLandmarks && !faceDetectedOnce) {
       faceDetectedOnce = true;
       trackEvent('face_detect');
@@ -535,16 +562,6 @@ function onScreen(n) {
   } else if (n === 4) {
     // Capture before transitioning to result
     doCapture();
-    // Animate progress steps
-    const steps = document.querySelectorAll('[data-screen="4"] .progress > div');
-    if (steps.length >= 3) {
-      setTimeout(() => {
-        steps[1].classList.remove('now');
-        const dot1 = steps[1].querySelector('.dot');
-        if (dot1) dot1.replaceWith(document.createTextNode('✓ '));
-        steps[2].classList.add('now');
-      }, 1000);
-    }
   }
 
   // Clean up when leaving camera screens
@@ -562,96 +579,73 @@ function onScreen(n) {
   }
 }
 
-// ---- Load salon designs from API ----
-const shopId = new URLSearchParams(window.location.search).get('shop') || '';
+// ---- 샵 디자인: 샵 페이지에서는 그 샵이 공개한 것만 보여준다 ----
+function setupDesigns() {
+  const chips = document.querySelector('[data-screen="3"] .styles'), grid = document.querySelector('[data-screen="1"] .grid');
+  if (!SHOP) {
+    document.querySelectorAll('.thumb, .mini').forEach(el => drawThumb(el, STYLES[el.closest('[data-style]').dataset.style]));
+    return;
+  }
+  chips.replaceChildren(); grid.replaceChildren();
+  for (const d of SHOP.designs) {
+    if (!d.sprite) continue;
+    const key = 'd' + d.id, sp = d.sprite, img = new Image();
+    img.src = sp.png_url; img.decode().catch(() => {});
+    const inner = v2(...sp.inner), outer = v2(...sp.outer);
+    spriteCache[key] = { img, lid: { inner, outer, top: mul(add(inner, outer), 0.5), up: v2(...sp.up) }, w: sp.w, refLash: sp.ref_lash };
+    window.names[key] = { ko: d.name, en: d.name };
+    const item = (cls, box, ...rest) => {
+      const b = document.createElement('button'); b.className = cls; b.dataset.style = key;
+      const pic = document.createElement('div'); pic.className = box + ' real-photo'; pic.style.background = `url("${d.image_url}") center/cover`;
+      b.append(pic, ...rest.map(([tag, txt]) => { const e = document.createElement(tag); e.textContent = txt; return e; })); return b;
+    };
+    chips.append(item('chip', 'mini', ['span', d.name]));
+    grid.append(item('design', 'thumb', ['b', d.name], ['small', d.description || '']));
+  }
+  document.querySelector('[data-screen="0"] .brand').textContent = SHOP.name;
+  const hero = document.querySelector('.hero'), first = SHOP.designs[0];
+  if (first) { hero.classList.add('photo'); hero.style.background = `url("${first.image_url}") center/cover`; }
+  else {
+    const p = document.createElement('p'); p.className = 'empty'; p.textContent = t('empty'); hero.replaceChildren(p);
+    document.querySelector('[data-screen="0"] [data-next]').hidden = true;
+  }
+  if (SHOP.preview) { const p = document.createElement('div'); p.className = 'preview'; p.textContent = t('preview'); document.querySelector('.phone').append(p); }
+  const want = 'd' + _params.get('design');
+  const pick = spriteCache[want] ? want : first && 'd' + first.id;
+  if (pick) document.querySelector(`[data-style="${pick}"]`)?.click();
+}
 
-async function loadDesigns() {
-  try {
-    let url = `${API}/api/designs`;
-    if (shopId) url += `?shop=${encodeURIComponent(shopId)}`;
-    const res = await fetch(url);
-    if (!res.ok) return;
-    const designs = await res.json();
-    if (!designs.length) return;
-
-    const chipContainer = document.querySelector('[data-screen="3"] .styles');
-    const gridContainer = document.querySelector('[data-screen="1"] .grid');
-    const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-    for (const d of designs) {
-      if (!d.lashmap) continue;
-      const key = 'd' + d.id;
-      const lm = d.lashmap;
-
-      // Register style preset from lashmap analysis (Bezier fallback)
-      STYLES[key] = {
-        zones: lm.zone_lengths_mm || [9, 10, 11, 10, 9],
-        curl: lm.curl || 'C',
-        volume: lm.volume || 'natural',
-        texture: lm.texture || 'even',
-      };
-
-      // Load sprite for image-warp rendering (if available)
-      if (d.sprite && d.sprite.png_url) {
-        const sp = d.sprite;
-        const spriteImg = new Image();
-        spriteImg.crossOrigin = 'anonymous';
-        spriteImg.src = API + sp.png_url;
-        const inner = v2(sp.inner[0], sp.inner[1]);
-        const outer = v2(sp.outer[0], sp.outer[1]);
-        spriteCache[key] = {
-          img: spriteImg,
-          lid: {
-            inner, outer,
-            top: mul(add(inner, outer), 0.5), // midpoint as top (sprite is flattened)
-            up: v2(sp.up[0], sp.up[1]),
-          },
-          w: sp.w,
-          refLash: sp.ref_lash,
-        };
-        // Pre-decode the image (non-blocking)
-        spriteImg.decode().catch(() => {});
-      }
-
-      // Register display name (global from inline script)
-      if (window.names) window.names[key] = { ko: d.name, en: d.name };
-
-      const img = d.image_url ? `${API}${d.image_url}` : '';
-      const short = [lm.curl + ' curl', lm.style, lm.texture !== 'even' ? lm.texture : ''].filter(Boolean).join(' · ');
-
-      if (chipContainer) {
-        const chip = document.createElement('button');
-        chip.className = 'chip';
-        chip.dataset.style = key;
-        chip.innerHTML = `<div class="mini"${img ? ` style="background:url('${img}') center/cover"` : ''}></div><span>${esc(d.name)}</span>`;
-        chipContainer.insertBefore(chip, chipContainer.firstChild);
-      }
-
-      if (gridContainer) {
-        const btn = document.createElement('button');
-        btn.className = 'design';
-        btn.dataset.style = key;
-        btn.innerHTML = `<div class="thumb${img ? ' real-photo' : ''}"${img ? ` style="background:url('${img}') center/cover"` : ''}></div><b>${esc(d.name)}</b><small>${esc(d.description || short)}</small>`;
-        gridContainer.insertBefore(btn, gridContainer.firstChild);
-      }
-    }
-  } catch { /* API not available */ }
+// 샘플 썸네일: 길이, 컬, 질감 값을 그대로 그려서 서로 다르게 보이게
+function drawThumb(el, preset) {
+  const W = 328, H = 200, c = document.createElement('canvas'); c.width = W; c.height = H; c.className = 'lash-thumb';
+  const x = c.getContext('2d'), at = u => v2(W * (0.22 + 0.56 * u), H * (0.70 + 0.55 * (u - 0.5) * (u - 0.5)));
+  x.lineCap = 'round'; x.strokeStyle = '#20271c'; x.lineWidth = 4; x.beginPath();
+  for (let i = 0; i <= 30; i++) { const p = at(i / 30); i ? x.lineTo(p.x, p.y) : x.moveTo(p.x, p.y); } x.stroke();
+  const n = preset.volume === 'volume' ? 58 : 30, curl = CURL_RAD[preset.curl];
+  for (let i = 0; i < n; i++) {
+    const u = 0.03 + 0.94 * i / (n - 1), spike = preset.texture === 'wispy' ? (i % 5 === 2 ? 1.25 : 0.68) : 1;
+    const len = (zoneLength(preset.zones, u) - 4.5) * 15 * spike, p = at(u), a = -Math.PI / 2 + (u - 0.42) * 1.2;
+    const m = v2(p.x + Math.cos(a) * len * 0.55, p.y + Math.sin(a) * len * 0.5), b = a + Math.tanh((u - 0.42) * 4) * curl * 0.5;
+    x.lineWidth = spike > 1 ? 3 : 1.9; x.beginPath(); x.moveTo(p.x, p.y); x.quadraticCurveTo(m.x, m.y, m.x + Math.cos(b) * len * 0.5, m.y + Math.sin(b) * len * 0.5); x.stroke();
+  }
+  el.classList.add('real-photo'); el.replaceChildren(c);
 }
 
 // ---- Event tracking (fire-and-forget) ----
 function trackEvent(type, data = {}) {
+  if (SHOP?.preview) return;
   const evt = {
     event: type,
     src: window._src,
     sid: sessionId,
-    shop: shopId || null,
+    shop: SHOP ? SHOP.slug : null,
     from: fromSource,
     style,
     lang: document.documentElement.lang,
     ts: new Date().toISOString(),
     ...data,
   };
-  fetch(`${API}/api/events`, {
+  fetch('/api/events', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(evt),
@@ -659,8 +653,49 @@ function trackEvent(type, data = {}) {
 }
 window._trackEvent = trackEvent;
 
+async function loadModel() {
+  try {
+    const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const make = delegate => FaceLandmarker.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate },
+      runningMode: 'VIDEO', numFaces: 1,
+    });
+    lm = await make('GPU').catch(() => make('CPU'));
+  } catch (e) {
+    console.error('MediaPipe load failed:', e);
+    trackEvent('model_fail');
+    modelFailed = true;
+    if (currentScreen === 2 || currentScreen === 3) showHelp('model');
+  }
+}
+let modelFailed = false;
+
+// 저장: 휴대폰은 공유창(사진 저장, 인스타 등), 안 되면 내려받기
+async function saveResult() {
+  const img = new Image(); img.src = capturedAfter; await img.decode();
+  const c = document.createElement('canvas'), bar = Math.round(img.width * 0.07); c.width = img.width; c.height = img.height + bar;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0); x.fillStyle = '#0d0e0f'; x.fillRect(0, img.height, c.width, bar);
+  x.fillStyle = '#fff'; x.textBaseline = 'middle'; x.font = `600 ${Math.round(bar * 0.38)}px sans-serif`;
+  const label = (SHOP ? SHOP.name + ' · ' : 'LASH PRO · ') + (window.names[style]?.[document.documentElement.lang] || '');
+  x.fillText(label, bar * 0.5, img.height + bar / 2, c.width - bar);
+  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+  const file = new File([blob], `lash-${Date.now()}.jpg`, { type: 'image/jpeg' });
+  if (/Android|iPhone|iPad/i.test(UA) && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
 // ---- Init ----
 async function init() {
+  if (SHOP) {
+    const label = () => {
+      document.querySelector('[data-screen="0"] h1').innerText = SHOP.name + t('shopHero');
+      const b = document.querySelector('[data-t="book"]'); if (!SHOP.booking_url && !SHOP.instagram) b.hidden = true;
+    };
+    window.addEventListener('lash:paint', label); label();
+  }
   trackEvent('page_open', {
     ua: navigator.userAgent,
     ref: document.referrer,
@@ -668,36 +703,13 @@ async function init() {
     sh: screen.height,
   });
 
-  // Load salon designs first (doesn't need MediaPipe, shouldn't block on it)
-  await loadDesigns();
-
-  try {
-    const vision = await FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-    );
-    lm = await FaceLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-        delegate: "GPU",
-      },
-      runningMode: "VIDEO",
-      numFaces: 1,
-    });
-  } catch (e) {
-    console.error('MediaPipe load failed:', e);
-    return;
-  }
-
-  // Start camera eagerly
-  await startCamera();
-
   // Listen for screen changes (dispatched by patched show())
-  window.addEventListener('lash:screen', e => onScreen(e.detail));
+  window.addEventListener('lash:screen', e => { document.querySelector('.help')?.remove(); onScreen(e.detail); if (modelFailed && !lm && e.detail === 2) showHelp('model'); });
 
   // Listen for style changes
   document.addEventListener('click', e => {
     const chip = e.target.closest('[data-style]');
-    if (chip && (currentScreen === 1 || currentScreen === 3)) {
+    if (chip) {
       style = chip.dataset.style;
       strands = null;
       trackEvent('design_select', { design_id: style, screen: currentScreen });
@@ -712,29 +724,18 @@ async function init() {
   document.addEventListener('click', e => {
     if (e.target.closest('[data-t="save"]') && capturedAfter) {
       trackEvent('result_save', { style });
-      const a = document.createElement('a');
-      a.href = capturedAfter;
-      a.download = `lash-tryon-${style}-${Date.now()}.jpg`;
-      a.click();
+      saveResult().catch(() => toast(t('saveFail')));
     }
     // Book button — open booking URL or show toast
     if (e.target.closest('[data-t="book"]')) {
-      const url = window.LASH_BOOKING_URL;
+      const url = SHOP && (SHOP.booking_url || (SHOP.instagram && 'https://instagram.com/' + SHOP.instagram));
       trackEvent('booking_click', { style, has_url: !!url });
-      if (url) {
-        window.open(url, '_blank');
-      } else {
-        const lang = document.documentElement.lang;
-        const msg = t('bookingSoon');
-        const toast = document.createElement('div');
-        toast.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#25191f;color:#fff;padding:13px 20px;border-radius:12px;font-size:13px;z-index:999;opacity:0;transition:.2s';
-        toast.textContent = msg;
-        document.body.appendChild(toast);
-        requestAnimationFrame(() => { toast.style.opacity = '1'; });
-        setTimeout(() => { toast.style.opacity = '0'; setTimeout(() => toast.remove(), 300); }, 1800);
-      }
+      if (url) window.open(url, '_blank', 'noopener'); else toast(t('sampleBook'));
     }
   });
+
+  setupDesigns();
+  loadModel();
 
   // If already on a camera screen, start
   const activeScreen = document.querySelector('.screen.active');

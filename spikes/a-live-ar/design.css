@@ -269,3 +269,16 @@ input[type=range] { min-height: 44px; margin: 0; accent-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 2026-12-29: 샵 페이지, 막혔을 때 안내, 썸네일 */
+.lash-thumb { display: block; width: 100%; height: 100%; object-fit: contain; }
+.thumb.real-photo::before, .thumb.real-photo::after { display: none; }
+.hero.photo > * { display: none; }
+[hidden] { display: none !important; }
+.empty { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; white-space: pre-line; color: var(--muted); }
+.preview { position: absolute; left: 0; right: 0; top: 2px; z-index: 40; padding: 3px; background: #f6ead9; color: #7a4b00; font-size: 12px; text-align: center; pointer-events: none; }
+.help { position: absolute; left: 24px; right: 24px; top: 112px; z-index: 25; padding: 28px 24px; border: 1px solid var(--ink); background: #fff; }
+.help h2 { font-size: 24px; }
+.help p { margin: 12px 0 20px; color: var(--muted); font-size: 14px; line-height: 1.7; word-break: keep-all; }
+.toast { position: fixed; left: 50%; bottom: 28px; z-index: 999; transform: translateX(-50%); max-width: calc(100% - 32px); padding: 13px 20px; background: var(--ink); color: #fff; font-size: 14px; }
+.chip, .chip.on { max-width: 150px; }

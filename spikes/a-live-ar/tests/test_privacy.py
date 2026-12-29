@@ -59,11 +59,11 @@ class PrivacyTest(unittest.TestCase):
             for m in ("GET", "HEAD"): self.assertEqual(self.req(m, path)[0], 404, (m, path))
 
     def test_public_pages_still_work(self):
-        for path in ("/", "/live.js", "/design.css", "/presets/catalog.json", "/api/designs", "/main?v=a", "/main?v=b", "/business", "/waitlist", "/privacy", "/privacy?lang=en"):
+        for path in ("/", "/live.js", "/design.css", "/presets/catalog.json", "/studio", "/main?v=a", "/main?v=b", "/business", "/waitlist", "/privacy", "/privacy?lang=en"):
             self.assertEqual(self.req("GET", path)[0], 200, path)
 
     def test_writes_need_password(self):
-        for m, path in (("POST", "/api/designs"), ("POST", "/api/tryon"), ("POST", "/api/feedback"), ("PUT", "/api/designs/1"), ("DELETE", "/api/designs/1")):
+        for m, path in (("POST", "/api/tryon"), ("POST", "/api/feedback"), ("POST", "/api/lashmap"), ("POST", "/api/eyepoints"), ("POST", "/api/lashsprite"), ("GET", "/api/admin/shops")):
             self.assertEqual(self.req(m, path, {})[0], 401, (m, path))
 
     def test_contact_needs_consent_and_valid_format(self):
